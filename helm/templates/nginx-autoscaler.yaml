@@ -4,10 +4,10 @@ metadata:
   creationTimestamp: null
   name: nginx
 spec:
-  maxReplicas: {{.Values.autoscale.maxPods}}
-  minReplicas: {{.Values.autoscale.minPods}}
+  maxReplicas: 5
+  minReplicas: 3
   scaleTargetRef:
     apiVersion: extensions/v1beta1
     kind: Deployment
     name: nginx
-  targetCPUUtilizationPercentage: {{.Values.autoscale.cpuThreshold}}
+  targetCPUUtilizationPercentage: 75
