@@ -3,6 +3,7 @@ from opwen_email_server.services.auth import Auth
 from opwen_email_server.services.auth import AzureAuth
 from opwen_email_server.services.auth import NoAuth
 from opwen_email_server.services.storage import AzureFileStorage
+from opwen_email_server.services.storage import AzureConditionalBlobStorage
 from opwen_email_server.services.storage import AzureObjectsStorage
 from opwen_email_server.services.storage import AzureObjectStorage
 from opwen_email_server.services.storage import AzureTextStorage
@@ -57,6 +58,54 @@ def get_raw_email_storage() -> AzureTextStorage:
         host=config.BLOBS_HOST,
         secure=config.BLOBS_SECURE,
         container=config.CONTAINER_SENDGRID_MIME,
+        provider=config.STORAGE_PROVIDER,
+    )
+
+
+@singleton
+def get_ai_processing_storage() -> AzureConditionalBlobStorage:
+    return AzureConditionalBlobStorage(
+        account=config.BLOBS_ACCOUNT,
+        key=config.BLOBS_KEY,
+        host=config.BLOBS_HOST,
+        secure=config.BLOBS_SECURE,
+        container=config.CONTAINER_AI_PROCESSING,
+        provider=config.STORAGE_PROVIDER,
+    )
+
+
+@singleton
+def get_ai_delivery_storage() -> AzureConditionalBlobStorage:
+    return AzureConditionalBlobStorage(
+        account=config.BLOBS_ACCOUNT,
+        key=config.BLOBS_KEY,
+        host=config.BLOBS_HOST,
+        secure=config.BLOBS_SECURE,
+        container=config.CONTAINER_AI_DELIVERY,
+        provider=config.STORAGE_PROVIDER,
+    )
+
+
+@singleton
+def get_sendgrid_receipt_storage() -> AzureConditionalBlobStorage:
+    return AzureConditionalBlobStorage(
+        account=config.BLOBS_ACCOUNT,
+        key=config.BLOBS_KEY,
+        host=config.BLOBS_HOST,
+        secure=config.BLOBS_SECURE,
+        container=config.CONTAINER_SENDGRID_RECEIPTS,
+        provider=config.STORAGE_PROVIDER,
+    )
+
+
+@singleton
+def get_ai_monitoring_storage() -> AzureConditionalBlobStorage:
+    return AzureConditionalBlobStorage(
+        account=config.BLOBS_ACCOUNT,
+        key=config.BLOBS_KEY,
+        host=config.BLOBS_HOST,
+        secure=config.BLOBS_SECURE,
+        container=config.CONTAINER_AI_MONITORING,
         provider=config.STORAGE_PROVIDER,
     )
 

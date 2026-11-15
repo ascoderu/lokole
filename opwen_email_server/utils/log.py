@@ -17,7 +17,6 @@ from cached_property import cached_property
 
 from opwen_email_server.config import APPINSIGHTS_HOST
 from opwen_email_server.config import APPINSIGHTS_KEY
-from opwen_email_server.utils.collections import append
 from opwen_email_server.utils.collections import singleton
 
 
@@ -49,19 +48,40 @@ class LogMixin:
     def log_warning(self, message: str, *args: Any):
         self._log(WARNING, message, args)
 
-    def log_exception(self, ex: Exception, message: str, *args: Any):
-        self._log(CRITICAL, message + ' (%r)', append(args, ex))
-
-        # noinspection PyBroadException
-        try:
-            raise ex
-        except Exception:
-            self._telemetry_client.track_exception()
-            self._telemetry_channel.flush()
+    def log_safe_exception(self, ex: Exception, action_name: str):
+        exception_type = type(ex).__name__
+        self._log(
+            CRITICAL,
+            '%s failed (%s)',
+            (action_name, exception_type),
+        )
+        self._telemetry_client.track_trace(
+            '%s failed' % action_name,
+            {'exception_type': exception_type},
+            severity='CRITICAL',
+        )
+        self._telemetry_channel.flush()
 
     def _log(self, level: int, log_message: str, log_args: Iterable[Any]):
         self._logger.log(level, log_message, *log_args)
 
+    @staticmethod
+    def _safe_event_properties(properties: Optional[dict]) -> dict:
+        properties = properties or {}
+        safe_properties = {}
+
+        for key in ('num_emails', 'num_users'):
+            value = properties.get(key)
+            if type(value) is int and value >= 0:
+                safe_properties[key] = value
+
+        folder = properties.get('folder')
+        if folder in ('received', 'sent'):
+            safe_properties['folder'] = folder
+
+        return safe_properties
+
     def log_event(self, event_name: str, properties: Optional[dict] = None):
-        self.log_info('%s|%s', event_name, properties)
-        self._telemetry_client.track_event(event_name, properties)
+        safe_properties = self._safe_event_properties(properties)
+        self.log_info('%s|%s', event_name, safe_properties)
+        self._telemetry_client.track_event(event_name, safe_properties)

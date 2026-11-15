@@ -159,7 +159,7 @@ class AzureEmailStore(EmailStore, LogMixin):
         try:
             email = self._email_storage.fetch_object(uid)
         except ObjectDoesNotExistError:
-            self.log_warning('Email at %s does not exist', uid)
+            self.log_warning('Email does not exist')
             return None
         else:
             email['read'] = True

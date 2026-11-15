@@ -139,7 +139,7 @@ class AzureAuth(Auth, LogMixin):
         auth = {'client_id': client_id, 'owner': owner['name'], 'domain': domain}
         self._storage.store_object(self._client_id_file(client_id), auth)
         self._storage.store_object(self._domain_file(domain), auth)
-        self.log_info('Registered client %s at domain %s', client_id, domain)
+        self.log_info('Registered client')
 
     def is_owner(self, domain: str, user: dict) -> bool:
         if self._sudo_scope in user.get('scopes', []):
@@ -148,7 +148,7 @@ class AzureAuth(Auth, LogMixin):
         try:
             auth = self._storage.fetch_object(self._domain_file(domain))
         except ObjectDoesNotExistError:
-            self.log_warning('Unrecognized domain %s', domain)
+            self.log_warning('Unrecognized domain')
             return False
 
         return auth.get('owner') == user['name']
@@ -162,23 +162,23 @@ class AzureAuth(Auth, LogMixin):
         try:
             auth = self._storage.fetch_object(self._domain_file(domain))
         except ObjectDoesNotExistError:
-            self.log_warning('Unrecognized domain %s', domain)
+            self.log_warning('Unrecognized domain')
             return None
 
         client_id = auth['client_id']
 
-        self.log_debug('Domain %s has client %s', domain, client_id)
+        self.log_debug('Resolved domain to client')
         return client_id
 
     def domain_for(self, client_id: str) -> Optional[str]:
         try:
             auth = self._storage.fetch_object(self._client_id_file(client_id))
         except ObjectDoesNotExistError:
-            self.log_warning('Unrecognized client %s', client_id)
+            self.log_warning('Unrecognized client')
             return None
         else:
             domain = auth['domain']
-            self.log_debug('Client %s has domain %s', client_id, domain)
+            self.log_debug('Resolved client to domain')
             return domain
 
     def domains(self) -> Iterable[str]:

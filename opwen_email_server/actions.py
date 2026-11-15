@@ -13,6 +13,8 @@ from libcloud.storage.types import ObjectDoesNotExistError
 from opwen_email_server.constants import events
 from opwen_email_server.constants import mailbox
 from opwen_email_server.constants import sync
+from opwen_email_server.mailers import AI_ADDRESS
+from opwen_email_server.services.ai_processing import AIProcessingLedger
 from opwen_email_server.services.auth import Auth
 from opwen_email_server.services.sendgrid import SendSendgridEmail
 from opwen_email_server.services.storage import AzureObjectsStorage
@@ -36,13 +38,23 @@ Response = Union[dict, Tuple[str, int]]
 
 
 class _Action(ABC, LogMixin):
+    _sanitize_exception_messages = False
 
     def __call__(self, *args, **kwargs) -> Response:
         try:
             return self._action(*args, **kwargs)
         except Exception as ex:
-            self.log_exception(ex, '%s(args=%r, kwargs=%r)', self.__class__.__name__, args, kwargs)
-            raise ex
+            self.log_safe_exception(ex, self.__class__.__name__)
+
+            if self._sanitize_exception_messages:
+                raise RuntimeError(type(ex).__name__) from None
+
+            try:
+                sanitized_exception = type(ex)(type(ex).__name__)
+            except Exception:
+                sanitized_exception = RuntimeError(type(ex).__name__)
+
+            raise sanitized_exception from None
 
     def _action(self, *args, **kwargs) -> Response:
         raise NotImplementedError  # pragma: no cover
@@ -91,14 +103,14 @@ class StoreInboundEmails(_Action):
         try:
             mime_email = self._raw_email_storage.fetch_text(resource_id)
         except ObjectDoesNotExistError:
-            self.log_warning('Inbound email %s does not exist', resource_id)
+            self.log_warning('Inbound email does not exist')
             return 'skipped', 202
 
         email = self._email_parser(mime_email)
         email_id = self._store_inbound_email(email)
 
-        self._raw_email_storage.delete(resource_id)
         self._next_task(email_id)
+        self._raw_email_storage.delete(resource_id)
 
         self.log_event(events.EMAIL_STORED_FOR_CLIENT, {'domain': get_domain(email.get('from') or '')})  # noqa: E501  # yapf: disable
         return 'OK', 200
@@ -251,34 +263,119 @@ class ReceiveInboundEmail(_Action):
 
 
 class ProcessServiceEmail(_Action):
+    _sanitize_exception_messages = True
 
     def __init__(self,
                  raw_email_storage: AzureTextStorage,
                  email_storage: AzureObjectStorage,
                  next_task: Callable[[str], None],
                  registry: Dict[str, Any],
-                 email_parser: Optional[Callable[[dict], dict]] = None):
+                 email_parser: Optional[Callable[[dict], dict]] = None,
+                 ai_processing_ledger: Optional[AIProcessingLedger] = None,
+                 ai_next_task: Optional[Callable[[str], None]] = None):
 
         self._raw_email_storage = raw_email_storage
         self._email_storage = email_storage
         self._next_task = next_task
         self._registry = registry
         self._email_parser = email_parser if email_parser else MimeEmailParser()
+        self._ai_processing_ledger = ai_processing_ledger
+        self._ai_next_task = ai_next_task
+
+    def _process_ai_email(self, resource_id: str, email: dict, mailer_service) -> bool:
+        ledger = self._ai_processing_ledger
+        if ledger is None:
+            raise RuntimeError('AI processing ledger is required for AI emails')
+
+        record = ledger.ensure_job(resource_id)
+        if record['state'] == 'DELIVERY_QUEUED':
+            return True
+
+        lease = ledger.acquire_lease(resource_id, 'process_service_email')
+        if lease is None:
+            return False
+
+        lease_token = lease['lease_token']
+
+        try:
+            result_ref = lease.get('result_ref')
+
+            if not result_ref:
+                result_ref = sha256(
+                    ('lokole-ai-reply:' + resource_id).encode('utf-8')
+                ).hexdigest()
+
+                try:
+                    formatted_email = self._email_storage.fetch_object(result_ref)
+                except ObjectDoesNotExistError:
+                    formatted_email = mailer_service(email)
+                    formatted_email['_uid'] = result_ref
+                    self._email_storage.store_object(result_ref, formatted_email)
+
+                stored = ledger.mark_reply_stored(
+                    resource_id,
+                    lease_token,
+                    result_ref,
+                )
+                if stored is None:
+                    raise RuntimeError('Lost AI processing lease while storing reply')
+
+                lease_token = None
+                lease = ledger.acquire_lease(
+                    resource_id,
+                    'process_service_email',
+                )
+                if lease is None:
+                    return False
+                lease_token = lease['lease_token']
+
+            next_task = self._ai_next_task or self._next_task
+            next_task(result_ref)
+
+            queued = ledger.mark_delivery_queued(
+                resource_id,
+                lease_token,
+            )
+            if queued is None:
+                raise RuntimeError('Lost AI processing lease while queuing delivery')
+
+            lease_token = None
+            return True
+
+        except Exception as ex:
+            if lease_token is not None:
+                ledger.mark_retry(resource_id, lease_token, type(ex).__name__)
+            raise
 
     def _action(self, resource_id):  # type: ignore
         try:
             mime_email = self._raw_email_storage.fetch_text(resource_id)
         except ObjectDoesNotExistError:
-            self.log_warning('Inbound email %s does not exist', resource_id)
+            self.log_warning('Inbound email does not exist')
             return 'skipped', 202
 
         email = self._email_parser(mime_email)
+
+        ai_processed = False
 
         for address in email.get('to', []):
             try:
                 mailer_service = self._registry[address]
             except KeyError:
-                self.log_warning('Skipping unknown mailer service: %s', address)
+                self.log_warning('Skipping unknown mailer service')
+                continue
+
+            if address == AI_ADDRESS:
+                if ai_processed:
+                    continue
+                ai_processed = True
+
+                if not self._process_ai_email(resource_id, email, mailer_service):
+                    self.log_info(
+                        'Deferring AI email processing for inbound email %s',
+                        resource_id,
+                    )
+                    return 'deferred', 202
                 continue
 
             formatted_email = mailer_service(email)

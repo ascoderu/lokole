@@ -46,6 +46,13 @@ services:
     depends_on:
       - rabbitmq
 
+  ai-delivery-beat:
+    image: ascoderu/opwenserver_app:latest
+    command: ["/bin/bash", "-c", "exec celery --app=opwen_email_server.integration.celery beat --loglevel=$$LOKOLE_LOG_LEVEL --schedule=/tmp/ai-delivery-beat-schedule --pidfile=/tmp/ai-delivery-beat.pid"]
+    <<: *shared-secret-environment
+    depends_on:
+      - rabbitmq
+
   rabbitmq:
     image: rabbitmq:management-alpine
     environment:

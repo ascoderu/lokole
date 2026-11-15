@@ -44,7 +44,7 @@ services:
       context: .
       dockerfile: docker/nginx/Dockerfile
     ports:
-      - ${APP_PORT}:8888
+      - 127.0.0.1:${APP_PORT}:8888
     environment:
       NGINX_WORKERS: ${NGINX_WORKERS}
       DNS_RESOLVER: 127.0.0.11
@@ -65,7 +65,7 @@ services:
       dockerfile: docker/statuspage/Dockerfile
       target: ${BUILD_TARGET}
     ports:
-      - ${STATUSPAGE_PORT}:3000
+      - 127.0.0.1:${STATUSPAGE_PORT}:3000
     command: ['npm', 'start']
     environment:
       PORT: 3000
@@ -94,14 +94,15 @@ services:
   api:
     <<: *shared-app-build
     command: ['/app/docker/app/run-gunicorn.sh']
+    env_file:
+      - ./secrets/users.env
     environment:
       <<: *shared-app-environment
       PORT: '8080'
       CONNEXION_SPEC: dir:/app/opwen_email_server/swagger
       SERVER_WORKERS: ${SERVER_WORKERS}
       TESTING_UI: 'True'
-      LOKOLE_REGISTRATION_USERNAME: admin
-      LOKOLE_REGISTRATION_PASSWORD: password
+      LOKOLE_AI_OPENAI_API_KEY: ${LOKOLE_AI_OPENAI_API_KEY:-}
     depends_on:
       - appinsights
       - azurite
@@ -113,6 +114,7 @@ services:
       <<: *shared-app-environment
       CELERY_QUEUE_NAMES: all
       QUEUE_WORKERS: ${QUEUE_WORKERS}
+      LOKOLE_AI_OPENAI_API_KEY: ${LOKOLE_AI_OPENAI_API_KEY:-}
     depends_on:
       - appinsights
       - azurite
@@ -128,7 +130,7 @@ services:
         VERSION: ${BUILD_TAG}
         PYTHON_VERSION: '3.12'
     ports:
-      - ${CLIENT_PORT}:5000
+      - 127.0.0.1:${CLIENT_PORT}:5000
     command: ['/app/docker/client/run-lokole.sh']
     environment:
       PYTHONDONTWRITEBYTECODE: '1'
@@ -155,7 +157,7 @@ services:
       RABBITMQ_DEFAULT_USER: ${LOKOLE_EMAIL_SERVER_QUEUES_SAS_NAME}
       RABBITMQ_DEFAULT_PASS: ${LOKOLE_EMAIL_SERVER_QUEUES_SAS_KEY}
     ports:
-      - ${RABBITMQ_PORT}:15672
+      - 127.0.0.1:${RABBITMQ_PORT}:15672
 
   appinsights:
     image: cwolff/appinsights-on-premises:0.2.0-libcloud
@@ -172,4 +174,4 @@ services:
     environment:
       AZURITE_ACCOUNTS: '${AZURITE_ACCOUNT}:${AZURITE_KEY};'
     ports:
-      - ${AZURITE_PORT}:10000
+      - 127.0.0.1:${AZURITE_PORT}:10000

@@ -9,6 +9,8 @@ from libcloud.storage.types import ObjectDoesNotExistError
 
 from opwen_email_server import actions
 from opwen_email_server.constants import sync
+from opwen_email_server.services.ai_processing import AIProcessingLedger
+from tests.opwen_email_server.services.test_ai_processing import InMemoryConditionalStorage
 from opwen_email_server.services.storage import AccessInfo
 from opwen_email_server.utils.serialization import from_jsonl_bytes
 from opwen_email_server.utils.serialization import to_jsonl_bytes
@@ -26,11 +28,45 @@ class ActionTests(TestCase):
             def _action(self):
                 int('not-a-number')
 
-        with self.assertRaises(ValueError):
-            action = TestAction()
-            action()
+        with self.assertLogs('gunicorn.error', level='CRITICAL') as captured:
+            with self.assertRaisesRegex(ValueError, 'ValueError'):
+                action = TestAction()
+                action()
 
-        mock_client.track_exception.assert_called_once_with()
+        self.assertNotIn('not-a-number', '\\n'.join(captured.output))
+        self.assertNotIn('args=', '\\n'.join(captured.output))
+        self.assertIn('ValueError', '\\n'.join(captured.output))
+        mock_client.track_trace.assert_called_once_with(
+            'TestAction failed',
+            {'exception_type': 'ValueError'},
+            severity='CRITICAL',
+        )
+        mock_client.track_exception.assert_not_called()
+        mock_channel.flush.assert_called_once_with()
+
+    @patch.object(actions._Action, '_telemetry_client')
+    @patch.object(actions._Action, '_telemetry_channel')
+    def test_logs_safe_exception_without_message_or_traceback(self, mock_channel, mock_client):
+
+        class TestAction(actions._Action):
+
+            def _action(self):
+                return None
+
+        action = TestAction()
+        with self.assertLogs('gunicorn.error', level='CRITICAL') as captured:
+            action.log_safe_exception(
+                ValueError('api_key=secret-test-value'),
+                'TestAction',
+            )
+
+        self.assertNotIn('secret-test-value', '\n'.join(captured.output))
+        mock_client.track_trace.assert_called_once_with(
+            'TestAction failed',
+            {'exception_type': 'ValueError'},
+            severity='CRITICAL',
+        )
+        mock_client.track_exception.assert_not_called()
         mock_channel.flush.assert_called_once_with()
 
 
@@ -127,6 +163,33 @@ class StoreInboundEmailsTests(TestCase):
         self.pending_storage.store_text.assert_called_once_with(f'{domain}/{email_id}', 'pending')
         self.email_parser.assert_called_once_with(raw_email)
         self.next_task.assert_called_once_with(email_id)
+
+    def test_queue_failure_preserves_raw_email(self):
+        resource_id = 'b8dcaf40-fd14-4a89-8898-c9514b0ad724'
+        domain = 'test.lokole.ca'
+        raw_email = 'dummy-mime'
+        parsed_email = {
+            'to': [f'foo@{domain}'],
+            'sent_at': '2020-02-01 21:17',
+        }
+
+        self.raw_email_storage.fetch_text.return_value = raw_email
+        self.email_parser.return_value = parsed_email
+        self.next_task.side_effect = RuntimeError('Queue unavailable')
+
+        with self.assertLogs('gunicorn.error', level='CRITICAL') as captured:
+            with self.assertRaisesRegex(RuntimeError, 'RuntimeError'):
+                self._execute_action(resource_id)
+
+        log_output = '\\n'.join(captured.output)
+        self.assertNotIn('Queue unavailable', log_output)
+        self.assertIn('RuntimeError', log_output)
+
+        self.raw_email_storage.fetch_text.assert_called_once_with(resource_id)
+        self.email_storage.store_object.assert_called_once()
+        self.pending_storage.store_text.assert_called_once()
+        self.next_task.assert_called_once()
+        self.raw_email_storage.delete.assert_not_called()
 
     def _execute_action(self, *args, **kwargs):
         action = actions.StoreInboundEmails(
@@ -334,8 +397,12 @@ class ProcessServiceEmailTests(TestCase):
         self.raw_email_storage = Mock()
         self.email_storage = Mock()
         self.next_task = MagicMock()
+        self.ai_next_task = MagicMock()
         self.registry = {'service@lokole.ca': (lambda email: email)}
         self.email_parser = MagicMock()
+        self.ai_processing_ledger = AIProcessingLedger(
+            InMemoryConditionalStorage()
+        )
 
     def test_202(self):
         resource_id = 'eb93fde9-0cc6-4339-b7d6-f6e838e78f1c'
@@ -358,6 +425,155 @@ class ProcessServiceEmailTests(TestCase):
         self.email_storage.store_object.assert_called_once()
         self.next_task.assert_called_once()
 
+    def test_ai_email_is_formatted_stored_and_scheduled(self):
+        resource_id = 'eb93fde9-0cc6-4339-b7d6-f6e838e78f1c'
+        pdf_content = b'%PDF-1.4 test document'
+
+        parsed_email = {
+            'to': ['ai@bot.lokole.ca'],
+            'from': 'user@lokole.ca',
+            'sent_at': '2026-11-05 20:00',
+            'subject': 'Test research',
+            'body': 'What is offline email?',
+        }
+
+        formatted_email = {
+            'to': ['user@lokole.ca'],
+            'from': 'ai@bot.lokole.ca',
+            'sent_at': '2026-11-05 20:01',
+            'subject': 'Lokole AI: Test research',
+            'body': 'Your PDF is attached.',
+            'attachments': [{
+                'filename': 'Test_research.pdf',
+                'content': pdf_content,
+            }],
+        }
+
+        self.raw_email_storage.fetch_text.return_value = 'some-mime'
+        self.email_parser.return_value = parsed_email
+        self.email_storage.fetch_object.side_effect = throw(ObjectDoesNotExistError(None, None, None))
+
+        ai_formatter = Mock(return_value=formatted_email)
+        self.registry = {'ai@bot.lokole.ca': ai_formatter}
+
+        _, status = self._execute_action(resource_id)
+
+        self.assertEqual(status, 200)
+        ai_formatter.assert_called_once_with(parsed_email)
+        self.email_storage.store_object.assert_called_once()
+
+        stored_id, stored_email = self.email_storage.store_object.call_args[0]
+
+        self.assertEqual(
+            stored_email['attachments'][0]['content'],
+            pdf_content,
+        )
+        self.assertEqual(stored_email['_uid'], stored_id)
+        self.ai_next_task.assert_called_once_with(stored_id)
+        self.next_task.assert_not_called()
+
+    def test_ai_email_real_formatter_generates_pdf_and_is_scheduled(self):
+        from datetime import datetime
+        from io import BytesIO
+        from pypdf import PdfReader
+
+        from opwen_email_server.mailers.ai import AIEmailFormatter
+        from opwen_email_server.utils.pdf_generator import PDFGenerator
+
+        resource_id = 'eb93fde9-0cc6-4339-b7d6-f6e838e78f1c'
+        parsed_email = {
+            'to': ['ai@bot.lokole.ca'],
+            'from': 'user@lokole.ca',
+            'sent_at': '2026-11-13 17:00',
+            'subject': 'Test research',
+            'body': 'What is offline email?',
+            'attachments': [],
+        }
+
+        provider = Mock()
+        provider.research.return_value = {
+            'answer': 'Offline email allows users to exchange messages '
+            'without a continuous internet connection.',
+            'sources': [{
+                'title': 'Offline email reference',
+                'url': 'https://example.org/offline-email',
+            }],
+        }
+
+        fixed_now = Mock(return_value=datetime(2026, 11, 13, 17, 0))
+        formatter = AIEmailFormatter(
+            provider=provider,
+            pdf_generator=PDFGenerator(now=fixed_now),
+            now=fixed_now,
+        )
+
+        self.raw_email_storage.fetch_text.return_value = 'some-mime'
+        self.email_parser.return_value = parsed_email
+        self.email_storage.fetch_object.side_effect = throw(ObjectDoesNotExistError(None, None, None))
+        self.registry = {'ai@bot.lokole.ca': formatter}
+
+        _, status = self._execute_action(resource_id)
+
+        self.assertEqual(status, 200)
+        provider.research.assert_called_once_with('Subject: Test research\n\nWhat is offline email?')
+        self.email_storage.store_object.assert_called_once()
+
+        stored_id, stored_email = self.email_storage.store_object.call_args[0]
+        attachment = stored_email['attachments'][0]
+        pdf_content = attachment['content']
+
+        self.assertTrue(pdf_content.startswith(b'%PDF-'))
+        self.assertEqual(attachment['filename'], 'Test_research.pdf')
+        self.assertEqual(stored_email['from'], 'ai@bot.lokole.ca')
+        self.assertEqual(stored_email['to'], ['user@lokole.ca'])
+        self.assertEqual(stored_email['_uid'], stored_id)
+
+        reader = PdfReader(BytesIO(pdf_content))
+        pdf_text = '\n'.join(page.extract_text() or '' for page in reader.pages)
+        self.assertIn('Test research', pdf_text)
+        self.assertIn('Offline email allows users', pdf_text)
+        self.assertIn('Offline email reference', pdf_text)
+        self.assertIn('https://example.org/offline-email', pdf_text)
+
+        self.ai_next_task.assert_called_once_with(stored_id)
+        self.next_task.assert_not_called()
+
+    def test_ai_failure_preserves_raw_email_for_retry(self):
+        resource_id = 'eb93fde9-0cc6-4339-b7d6-f6e838e78f1c'
+
+        parsed_email = {
+            'to': ['ai@bot.lokole.ca'],
+            'from': 'user@lokole.ca',
+            'subject': 'Test research',
+            'body': 'What is offline email?',
+        }
+
+        self.raw_email_storage.fetch_text.return_value = 'some-mime'
+        self.email_parser.return_value = parsed_email
+        self.email_storage.fetch_object.side_effect = throw(ObjectDoesNotExistError(None, None, None))
+
+        ai_formatter = Mock(
+            side_effect=RuntimeError('Sensitive detail: api_key=secret-test-value')
+        )
+        self.registry = {'ai@bot.lokole.ca': ai_formatter}
+
+        with self.assertLogs('gunicorn.error', level='CRITICAL') as captured:
+            with self.assertRaisesRegex(RuntimeError, 'RuntimeError'):
+                self._execute_action(resource_id)
+
+        self.assertNotIn('secret-test-value', '\n'.join(captured.output))
+        self.assertNotIn('api_key', '\n'.join(captured.output))
+
+        ai_formatter.assert_called_once_with(parsed_email)
+        self.raw_email_storage.delete.assert_not_called()
+        self.email_storage.store_object.assert_not_called()
+        self.ai_next_task.assert_not_called()
+        self.next_task.assert_not_called()
+
+        record = self.ai_processing_ledger.get(resource_id)
+        self.assertEqual(record['error'], 'RuntimeError')
+        self.assertNotIn('secret-test-value', record['error'])
+
     def _execute_action(self, *args, **kwargs):
         action = actions.ProcessServiceEmail(
             raw_email_storage=self.raw_email_storage,
@@ -365,6 +581,8 @@ class ProcessServiceEmailTests(TestCase):
             next_task=self.next_task,
             registry=self.registry,
             email_parser=self.email_parser,
+            ai_processing_ledger=self.ai_processing_ledger,
+            ai_next_task=self.ai_next_task,
         )
 
         return action(*args, **kwargs)
