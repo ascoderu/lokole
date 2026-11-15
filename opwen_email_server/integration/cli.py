@@ -43,6 +43,7 @@ def print_queues(separator):
             config.SEND_QUEUE,
             config.MAILBOX_RECEIVED_QUEUE,
             config.MAILBOX_SENT_QUEUE,
+            config.AI_DELIVERY_QUEUE,
         )))
 
 

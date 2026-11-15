@@ -24,7 +24,7 @@ class _MxRecords(LogMixin):
 
     def __call__(self, domain: str) -> None:
         if not self._secret:
-            self.log_warning('No key, skipping MX setup for %s', domain)
+            self.log_warning('No DNS key; MX setup skipped')
             return
 
         domain_parts = domain.split('.')
@@ -45,10 +45,10 @@ class DeleteMxRecords(_MxRecords):
         try:
             record = next(record for record in self._driver.iterate_records(zone) if record.name == client_name)
         except StopIteration:
-            self.log_warning('No MX records for client %s.%s exist', client_name, zone.domain)
+            self.log_warning('No MX records exist for client')
         else:
             self._driver.delete_record(record)
-            self.log_info('Deleted MX records for client %s.%s', client_name, zone.domain)
+            self.log_info('Deleted MX records for client')
 
 
 class SetupMxRecords(_MxRecords):
@@ -69,7 +69,7 @@ class SetupMxRecords(_MxRecords):
                                        if record.name == client_name and record.type == RecordType.MX)
             except StopIteration:
                 # Shouldn't happen, but handle gracefully
-                self.log_warning('MX record exists but could not be found for %s.%s', client_name, zone.domain)
+                self.log_warning('MX record exists but could not be found')
                 return
 
             if existing_record.data != MX_RECORD:
@@ -81,9 +81,8 @@ class SetupMxRecords(_MxRecords):
                     data=MX_RECORD,
                     extra={'priority': 0},
                 )
-                self.log_info('Updated MX records for client %s.%s from %s to %s', client_name, zone.domain,
-                              existing_record.data, MX_RECORD)
+                self.log_info('Updated MX records for client')
             else:
-                self.log_info('MX records for client %s.%s already exist with correct value', client_name, zone.domain)
+                self.log_info('MX records for client already have the correct value')
         else:
-            self.log_info('Set up MX records for client %s.%s', client_name, zone.domain)
+            self.log_info('Set up MX records for client')

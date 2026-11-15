@@ -35,7 +35,7 @@ email_receive = ReceiveInboundEmail(
 receive_service_email = ReceiveInboundEmail(
     auth=get_no_auth(),
     raw_email_storage=get_raw_email_storage(),
-    next_task=process_service_email,
+    next_task=process_service_email.delay,
 )
 
 client_write = UploadClientEmails(

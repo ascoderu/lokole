@@ -10,6 +10,7 @@ from typing import Optional
 from typing import Tuple
 
 from cached_property import cached_property
+from libcloud.common.types import LibcloudError
 from libcloud.storage.base import Container
 from libcloud.storage.base import Object
 from libcloud.storage.base import StorageDriver
@@ -125,10 +126,10 @@ class _BaseAzureStorage(LogMixin):
         try:
             resource = self._client.get_object(resource_id)
         except ObjectDoesNotExistError:
-            self.log_warning('deleted missing %s', resource_id)
+            self.log_warning('delete skipped; resource does not exist')
         else:
             resource.delete()
-            self.log_debug('deleted %s', resource_id)
+            self.log_debug('deleted resource')
 
     def iter(self, prefix: Optional[str] = None) -> Iterator[str]:
         resources = self._client.iterate_objects(prefix=prefix)
@@ -143,20 +144,182 @@ class _BaseAzureStorage(LogMixin):
                 resource_id = resource_id[:-len(self._generated_suffix)]
 
             yield resource_id
-            self.log_debug('listed %s', resource_id)
+            self.log_debug('listed resource')
+
+
+class AzureConditionalBlobStorage(_BaseAzureStorage):
+    """Azure Blob storage with atomic conditional operations."""
+
+    def create_if_absent(self, resource_id: str, content: bytes) -> bool:
+        if not isinstance(content, bytes):
+            raise TypeError('content must be bytes')
+
+        object_name = resource_id if self._case_sensitive else resource_id.lower()
+        container = self._client._wrapped
+        object_path = self._driver._get_object_path(container, object_name)
+
+        headers = {
+            'If-None-Match': '*',
+            'Content-Length': str(len(content)),
+            'Content-Type': 'application/octet-stream',
+            'x-ms-blob-type': 'BlockBlob',
+        }
+
+        response = self._driver.connection.request(
+            object_path,
+            data=content,
+            headers=headers,
+            method='PUT',
+            raw=True,
+        )
+
+        if response.status == 201:
+            self.log_debug('created blob')
+            return True
+
+        if response.status == 412:
+            self.log_debug('blob already exists')
+            return False
+
+        if (
+            response.status == 409
+            and response.headers.get('x-ms-error-code') == 'BlobAlreadyExists'
+        ):
+            self.log_debug('blob already exists')
+            return False
+
+        raise LibcloudError(
+            'Azure conditional blob creation failed with HTTP status {}'.format(
+                response.status
+            ),
+            driver=self._driver,
+        )
+
+    def read_with_etag(
+        self,
+        resource_id: str,
+    ) -> Optional[Tuple[bytes, str]]:
+        object_name = resource_id if self._case_sensitive else resource_id.lower()
+        container = self._client._wrapped
+        object_path = self._driver._get_object_path(container, object_name)
+
+        response = self._driver.connection.request(
+            object_path,
+            method='GET',
+            raw=True,
+        )
+
+        if response.status == 404:
+            self.log_debug('blob does not exist')
+            return None
+
+        if response.status != 200:
+            raise LibcloudError(
+                'Azure conditional blob read failed with HTTP status {}'.format(
+                    response.status
+                ),
+                driver=self._driver,
+            )
+
+        etag = response.headers.get('etag')
+        if not etag:
+            raise LibcloudError(
+                'Azure conditional blob read returned no ETag',
+                driver=self._driver,
+            )
+
+        content = response.body
+        self.log_debug('read %d bytes from blob', len(content))
+        return content, etag
+
+    def replace_if_match(
+        self,
+        resource_id: str,
+        content: bytes,
+        etag: str,
+    ) -> bool:
+        if not isinstance(content, bytes):
+            raise TypeError('content must be bytes')
+
+        if not etag:
+            raise ValueError('etag must not be empty')
+
+        object_name = resource_id if self._case_sensitive else resource_id.lower()
+        container = self._client._wrapped
+        object_path = self._driver._get_object_path(container, object_name)
+
+        headers = {
+            'If-Match': etag,
+            'Content-Length': str(len(content)),
+            'Content-Type': 'application/octet-stream',
+            'x-ms-blob-type': 'BlockBlob',
+        }
+
+        response = self._driver.connection.request(
+            object_path,
+            data=content,
+            headers=headers,
+            method='PUT',
+            raw=True,
+        )
+
+        if response.status == 201:
+            self.log_debug('replaced blob')
+            return True
+
+        if response.status == 412:
+            self.log_debug('ETag conflict replacing blob')
+            return False
+
+        raise LibcloudError(
+            'Azure conditional blob replacement failed with HTTP status {}'.format(
+                response.status
+            ),
+            driver=self._driver,
+        )
+
+    def delete_if_match(self, resource_id: str, etag: str) -> bool:
+        if not etag:
+            raise ValueError('etag must not be empty')
+
+        object_name = resource_id if self._case_sensitive else resource_id.lower()
+        container = self._client._wrapped
+        object_path = self._driver._get_object_path(container, object_name)
+
+        response = self._driver.connection.request(
+            object_path,
+            headers={'If-Match': etag},
+            method='DELETE',
+            raw=True,
+        )
+
+        if response.status == 202:
+            self.log_debug('conditionally deleted blob')
+            return True
+
+        if response.status in (404, 412):
+            self.log_debug('blob absent or ETag conflict deleting')
+            return False
+
+        raise LibcloudError(
+            'Azure conditional blob deletion failed with HTTP status {}'.format(
+                response.status
+            ),
+            driver=self._driver,
+        )
 
 
 class AzureFileStorage(_BaseAzureStorage):
 
     def store_file(self, resource_id: str, path: str):
-        self.log_debug('storing file %s at %s', path, resource_id)
+        self.log_debug('storing file')
         self._client.upload_object(path, resource_id)
 
     def fetch_file(self, resource_id: str) -> str:
         resource = self._client.get_object(resource_id)
         path = create_tempfilename(resource_id)
         resource.download(path)
-        self.log_debug('fetched file %s from %s', path, resource_id)
+        self.log_debug('fetched file')
         return path
 
 
@@ -165,7 +328,7 @@ class _AzureBytesStorage(_BaseAzureStorage):
 
     def store_bytes(self, resource_id: str, content: bytes):
         filename = self._to_filename(resource_id)
-        self.log_debug('storing %d bytes at %s', len(content), filename)
+        self.log_debug('storing %d bytes', len(content))
         upload = BytesIO()
         upload.write(gzip_bytes(content))
         upload.seek(0)
@@ -179,7 +342,7 @@ class _AzureBytesStorage(_BaseAzureStorage):
             download.write(chunk)
         download.seek(0)
         content = gunzip_bytes(download.read())
-        self.log_debug('fetched %d bytes from %s', len(content), filename)
+        self.log_debug('fetched %d bytes', len(content))
         return content
 
     def delete(self, resource_id: str):
@@ -286,7 +449,7 @@ class AzureObjectsStorage(LogMixin):
             if num_stored > 0:
                 self._file_storage.store_file(resource_id, path)
 
-        self.log_debug('stored %d objects at %s', num_stored, resource_id)
+        self.log_debug('stored %d objects', num_stored)
         return resource_id if num_stored > 0 else None
 
     def fetch_objects(self, resource_id: str, download: Download) -> Iterable[dict]:
@@ -303,7 +466,7 @@ class AzureObjectsStorage(LogMixin):
                         continue
                     num_fetched += 1
                     yield obj
-        self.log_debug('fetched %d objects from %s', num_fetched, resource_id)
+        self.log_debug('fetched %d objects', num_fetched)
 
     def delete(self, resource_id: str):
         self._file_storage.delete(resource_id)

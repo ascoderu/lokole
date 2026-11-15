@@ -30,6 +30,10 @@ CONTAINER_EMAILS = f'emails{resource_suffix}'
 CONTAINER_MAILBOX = f'mailbox{resource_suffix}'
 CONTAINER_USERS = f'users{resource_suffix}'
 CONTAINER_SENDGRID_MIME = f'sendgridinboundemails{resource_suffix}'
+CONTAINER_AI_PROCESSING = f'aiprocessing{resource_suffix}'
+CONTAINER_AI_DELIVERY = f'aidelivery{resource_suffix}'
+CONTAINER_SENDGRID_RECEIPTS = f'sendgridreceipts{resource_suffix}'
+CONTAINER_AI_MONITORING = f'aimonitoring{resource_suffix}'
 CONTAINER_PENDING = f'pendingemails{resource_suffix}'
 CONTAINER_AUTH = f'clientsauth{resource_suffix}'
 
@@ -37,6 +41,7 @@ REGISTER_CLIENT_QUEUE = f'register{resource_suffix}'
 INBOUND_STORE_QUEUE = f'inbound{resource_suffix}'
 WRITTEN_STORE_QUEUE = f'written{resource_suffix}'
 PROCESS_SERVICE_QUEUE = f'service{resource_suffix}'
+AI_DELIVERY_QUEUE = f'aidelivery{resource_suffix}'
 SEND_QUEUE = f'send{resource_suffix}'
 MAILBOX_RECEIVED_QUEUE = f'mailboxreceived{resource_suffix}'
 MAILBOX_SENT_QUEUE = f'mailboxsent{resource_suffix}'
@@ -44,6 +49,27 @@ MAILBOX_SENT_QUEUE = f'mailboxsent{resource_suffix}'
 SENDGRID_MAX_RETRIES = env.int('LOKOLE_SENDGRID_MAX_RETRIES', 20)
 SENDGRID_RETRY_INTERVAL_SECONDS = env.float('LOKOLE_SENDGRID_RETRY_INTERVAL_SECONDS', 5)
 SENDGRID_KEY = env('LOKOLE_SENDGRID_KEY', '')
+SENDGRID_INBOUND_SECURITY_POLICY_ID = env(
+    'LOKOLE_SENDGRID_INBOUND_SECURITY_POLICY_ID',
+    '',
+)
+SENDGRID_INBOUND_PUBLIC_KEY = env(
+    'LOKOLE_SENDGRID_INBOUND_PUBLIC_KEY',
+    '',
+)
+SENDGRID_INBOUND_SIGNATURE_REQUIRED = env.bool(
+    'LOKOLE_SENDGRID_INBOUND_SIGNATURE_REQUIRED',
+    False,
+)
+
+SENDGRID_EVENT_PUBLIC_KEY = env(
+    'LOKOLE_SENDGRID_EVENT_PUBLIC_KEY',
+    '',
+)
+SENDGRID_EVENT_SIGNATURE_REQUIRED = env.bool(
+    'LOKOLE_SENDGRID_EVENT_SIGNATURE_REQUIRED',
+    False,
+)
 
 # TODO: switch to Cloudflare API Token with only Zone.DNS permissions
 # needs https://github.com/apache/libcloud/pull/1564 to be released
@@ -73,3 +99,18 @@ if env('LOKOLE_QUEUE_BROKER_SCHEME', ''):
     QUEUE_BROKER = f"{QUEUE_BROKER_SCHEME}://{username}:{password}@{QUEUE_BROKER_HOST}"
 else:
     QUEUE_BROKER = env('LOKOLE_QUEUE_BROKER_URL', '')
+
+# Lokole AI research provider
+LOKOLE_AI_OPENAI_API_KEY = env('LOKOLE_AI_OPENAI_API_KEY', '')
+LOKOLE_AI_OPENAI_API_URL = env(
+    'LOKOLE_AI_OPENAI_API_URL',
+    'https://api.openai.com/v1/responses',
+)
+LOKOLE_AI_OPENAI_MODEL = env(
+    'LOKOLE_AI_OPENAI_MODEL',
+    'gpt-6-astra',
+)
+LOKOLE_AI_OPENAI_TIMEOUT_SECONDS = env.int(
+    'LOKOLE_AI_OPENAI_TIMEOUT_SECONDS',
+    90,
+)

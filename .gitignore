@@ -29,3 +29,6 @@ requirements.txt.out
 *.mo
 *.pot
 /state/
+
+# Local Python virtual environment
+.venv/

@@ -26,6 +26,55 @@ class ConfigTests(TestCase):
         with setenvs(envs):
             self.assertEqual(config.QUEUE_BROKER, 'azureservicebus://user:pass@host')
 
+    def test_sendgrid_inbound_security_defaults(self):
+        envs = {
+            'LOKOLE_SENDGRID_INBOUND_SECURITY_POLICY_ID': None,
+            'LOKOLE_SENDGRID_INBOUND_PUBLIC_KEY': None,
+            'LOKOLE_SENDGRID_INBOUND_SIGNATURE_REQUIRED': None,
+        }
+        with setenvs(envs):
+            self.assertEqual(config.SENDGRID_INBOUND_SECURITY_POLICY_ID, '')
+            self.assertEqual(config.SENDGRID_INBOUND_PUBLIC_KEY, '')
+            self.assertFalse(config.SENDGRID_INBOUND_SIGNATURE_REQUIRED)
+
+    def test_sendgrid_inbound_security_environment(self):
+        envs = {
+            'LOKOLE_SENDGRID_INBOUND_SECURITY_POLICY_ID': 'test-policy-id',
+            'LOKOLE_SENDGRID_INBOUND_PUBLIC_KEY': 'test-public-key',
+            'LOKOLE_SENDGRID_INBOUND_SIGNATURE_REQUIRED': 'true',
+        }
+        with setenvs(envs):
+            self.assertEqual(
+                config.SENDGRID_INBOUND_SECURITY_POLICY_ID,
+                'test-policy-id',
+            )
+            self.assertEqual(
+                config.SENDGRID_INBOUND_PUBLIC_KEY,
+                'test-public-key',
+            )
+            self.assertTrue(config.SENDGRID_INBOUND_SIGNATURE_REQUIRED)
+
+    def test_sendgrid_event_security_defaults(self):
+        envs = {
+            'LOKOLE_SENDGRID_EVENT_PUBLIC_KEY': None,
+            'LOKOLE_SENDGRID_EVENT_SIGNATURE_REQUIRED': None,
+        }
+        with setenvs(envs):
+            self.assertEqual(config.SENDGRID_EVENT_PUBLIC_KEY, '')
+            self.assertFalse(config.SENDGRID_EVENT_SIGNATURE_REQUIRED)
+
+    def test_sendgrid_event_security_environment(self):
+        envs = {
+            'LOKOLE_SENDGRID_EVENT_PUBLIC_KEY': 'event-test-public-key',
+            'LOKOLE_SENDGRID_EVENT_SIGNATURE_REQUIRED': 'true',
+        }
+        with setenvs(envs):
+            self.assertEqual(
+                config.SENDGRID_EVENT_PUBLIC_KEY,
+                'event-test-public-key',
+            )
+            self.assertTrue(config.SENDGRID_EVENT_SIGNATURE_REQUIRED)
+
     def test_container_names_are_valid(self):
         acceptable_container_name = '^[a-z0-9][a-z0-9-]{2,62}$'
 
@@ -47,11 +96,24 @@ def get_constants(container):
 
 @contextmanager
 def setenvs(envs):
+    previous = {
+        key: environ.get(key)
+        for key in envs
+    }
+
     for key, value in envs.items():
-        environ[key] = value
+        if value is None:
+            environ.pop(key, None)
+        else:
+            environ[key] = value
 
     reload(config)
-    yield
-
-    for key in envs:
-        del environ[key]
+    try:
+        yield
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                environ.pop(key, None)
+            else:
+                environ[key] = value
+        reload(config)
