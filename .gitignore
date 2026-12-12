@@ -32,3 +32,6 @@ requirements.txt.out
 
 # Local Python virtual environment
 .venv/
+
+# Local environment secrets
+.env
