@@ -175,3 +175,9 @@ services:
       AZURITE_ACCOUNTS: '${AZURITE_ACCOUNT}:${AZURITE_KEY};'
     ports:
       - 127.0.0.1:${AZURITE_PORT}:10000
+    volumes:
+      - azurite_data:/data
+
+volumes:
+  azurite_data:
+    name: lokole-ai-reconcile-azurite-data
