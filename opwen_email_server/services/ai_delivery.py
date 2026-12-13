@@ -117,6 +117,140 @@ class AIDeliveryLedger:
 
         return existing
 
+    def ensure_mailbox_indexing(
+        self,
+        result_ref: str,
+        max_conflicts: int = 5,
+    ) -> Optional[dict]:
+        """Initialize independent Sent and Received indexing progress."""
+        if not result_ref:
+            raise ValueError('result_ref must not be empty')
+        if max_conflicts <= 0:
+            raise ValueError('max_conflicts must be positive')
+
+        for _ in range(max_conflicts):
+            result = self._storage.read_with_etag(result_ref)
+            if result is None:
+                raise KeyError('AI delivery record does not exist')
+
+            content, etag = result
+            record = json.loads(content.decode('utf-8'))
+            indexing = record.setdefault('mailbox_indexing', {})
+            changed = False
+
+            for folder in ('sent', 'received'):
+                if folder not in indexing:
+                    indexing[folder] = {
+                        'state': 'PENDING',
+                        'attempts': 0,
+                        'last_enqueued_at': None,
+                        'indexed_at': None,
+                    }
+                    changed = True
+
+            if not changed:
+                return record
+
+            if self._storage.replace_if_match(
+                result_ref,
+                self._encode(record),
+                etag,
+            ):
+                return record
+
+        return None
+
+    def reserve_indexing_enqueue(
+        self,
+        result_ref: str,
+        folder: str,
+        cooldown_seconds: int = 300,
+        max_conflicts: int = 5,
+    ) -> bool:
+        """Reserve one folder's indexing task without changing delivery state."""
+        if folder not in ('sent', 'received'):
+            raise ValueError('folder must be sent or received')
+        if cooldown_seconds <= 0:
+            raise ValueError('cooldown_seconds must be positive')
+        if max_conflicts <= 0:
+            raise ValueError('max_conflicts must be positive')
+
+        cooldown = timedelta(seconds=cooldown_seconds)
+
+        for _ in range(max_conflicts):
+            result = self._storage.read_with_etag(result_ref)
+            if result is None:
+                return False
+
+            content, etag = result
+            record = json.loads(content.decode('utf-8'))
+
+            if record.get('state') not in (ACCEPTED, DELIVERED):
+                return False
+
+            indexing = record.get('mailbox_indexing', {}).get(folder)
+
+            if not indexing or indexing.get('state') != 'PENDING':
+                return False
+
+            now = self._now()
+            last_enqueued = indexing.get('last_enqueued_at')
+            if last_enqueued:
+                last_enqueued_at = datetime.fromisoformat(last_enqueued)
+                if now - last_enqueued_at < cooldown:
+                    return False
+
+            indexing['last_enqueued_at'] = now.isoformat()
+            indexing['attempts'] = indexing.get('attempts', 0) + 1
+
+            if self._storage.replace_if_match(
+                result_ref,
+                self._encode(record),
+                etag,
+            ):
+                return True
+
+        return False
+
+    def mark_indexed(
+        self,
+        result_ref: str,
+        folder: str,
+        max_conflicts: int = 5,
+    ) -> bool:
+        """Mark a folder indexed only after its mailbox action succeeds."""
+        if folder not in ('sent', 'received'):
+            raise ValueError('folder must be sent or received')
+        if max_conflicts <= 0:
+            raise ValueError('max_conflicts must be positive')
+
+        for _ in range(max_conflicts):
+            result = self._storage.read_with_etag(result_ref)
+            if result is None:
+                return False
+
+            content, etag = result
+            record = json.loads(content.decode('utf-8'))
+            indexing = record.get('mailbox_indexing', {}).get(folder)
+
+            if not indexing:
+                return False
+
+            if indexing.get('state') == 'INDEXED':
+                return True
+
+            indexing['state'] = 'INDEXED'
+            indexing['indexed_at'] = self._now().isoformat()
+
+            if self._storage.replace_if_match(
+                result_ref,
+                self._encode(record),
+                etag,
+            ):
+                return True
+
+        return False
+
     def reserve_recovery_enqueue(
         self,
         result_ref: str,

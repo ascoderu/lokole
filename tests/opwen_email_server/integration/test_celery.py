@@ -30,7 +30,10 @@ from opwen_email_server.integration.celery import process_service_email
 from opwen_email_server.integration.celery import enqueue_ai_reply
 from opwen_email_server.integration.celery import send_ai_reply
 from opwen_email_server.integration.celery import recover_ai_deliveries
+from opwen_email_server.integration.celery import recover_ai_mailbox_indexing
 from opwen_email_server.integration.celery import recover_ai_processing
+from opwen_email_server.integration.celery import index_ai_reply_sent_for_mailbox
+from opwen_email_server.integration.celery import index_ai_reply_received_for_mailbox
 from opwen_email_server.integration.celery import _validated_ai_failure_recipient
 from opwen_email_server.integration.celery import cleanup_sendgrid_webhook_receipts
 from opwen_email_server.integration.celery import mark_stale_ai_workers
@@ -200,23 +203,384 @@ class AIDeliveryTaskTests(TestCase):
         email_storage.assert_not_called()
         ledger_factory.return_value.complete_attempt.assert_not_called()
 
-    def test_enqueue_creates_ledger_and_indexes_sent_reply(self):
+    def test_enqueue_queues_delivery_without_indexing_pending_reply(self):
         with patch(
             'opwen_email_server.integration.celery.get_ai_delivery_storage'
         ), patch(
             'opwen_email_server.integration.celery.AIDeliveryLedger'
         ) as ledger_factory, patch.object(
             send_ai_reply, 'delay'
-        ) as send_task, patch(
-            'opwen_email_server.integration.celery.index_sent_email_for_mailbox'
-        ) as index_sent:
+        ) as send_task, patch.object(
+            index_ai_reply_sent_for_mailbox, 'delay'
+        ) as index_sent, patch.object(
+            index_ai_reply_received_for_mailbox, 'delay'
+        ) as index_received:
+            ledger = ledger_factory.return_value
+            ledger.ensure_mailbox_indexing.return_value = {
+                'sent': {'state': 'PENDING'},
+                'received': {'state': 'PENDING'},
+            }
+            ledger.reserve_indexing_enqueue.return_value = False
+
             enqueue_ai_reply(self.result_ref)
 
-        ledger_factory.return_value.ensure_delivery.assert_called_once_with(
-            self.result_ref
+        ledger.ensure_delivery.assert_called_once_with(self.result_ref)
+        ledger.ensure_mailbox_indexing.assert_called_once_with(self.result_ref)
+        self.assertEqual(
+            ledger.reserve_indexing_enqueue.call_args_list,
+            [
+                ((self.result_ref, 'sent'), {'cooldown_seconds': 300}),
+                ((self.result_ref, 'received'), {'cooldown_seconds': 300}),
+            ],
         )
         send_task.assert_called_once_with(self.result_ref)
-        index_sent.delay.assert_called_once_with(self.result_ref)
+        index_sent.assert_not_called()
+        index_received.assert_not_called()
+
+    def test_enqueue_reserves_sent_and_received_independently(self):
+        with patch(
+            'opwen_email_server.integration.celery.get_ai_delivery_storage'
+        ), patch(
+            'opwen_email_server.integration.celery.AIDeliveryLedger'
+        ) as ledger_factory, patch.object(
+            send_ai_reply, 'delay'
+        ), patch.object(
+            index_ai_reply_sent_for_mailbox, 'delay'
+        ) as index_sent, patch.object(
+            index_ai_reply_received_for_mailbox, 'delay'
+        ) as index_received:
+            ledger = ledger_factory.return_value
+            ledger.ensure_mailbox_indexing.return_value = {
+                'sent': {'state': 'PENDING'},
+                'received': {'state': 'PENDING'},
+            }
+            ledger.reserve_indexing_enqueue.side_effect = [True, False]
+
+            enqueue_ai_reply(self.result_ref)
+
+        index_sent.assert_called_once_with(self.result_ref)
+        index_received.assert_not_called()
+
+    def test_sent_mailbox_indexing_marks_folder_after_action_succeeds(self):
+        with patch(
+            'opwen_email_server.integration.celery.get_email_storage'
+        ), patch(
+            'opwen_email_server.integration.celery.get_mailbox_storage'
+        ), patch(
+            'opwen_email_server.integration.celery.IndexSentEmailForMailbox'
+        ) as action_factory, patch(
+            'opwen_email_server.integration.celery.get_ai_delivery_storage'
+        ), patch(
+            'opwen_email_server.integration.celery.AIDeliveryLedger'
+        ) as ledger_factory:
+            action_factory.return_value.return_value = ('OK', 200)
+            ledger_factory.return_value.mark_indexed.return_value = True
+
+            index_ai_reply_sent_for_mailbox.run(self.result_ref)
+
+        action_factory.return_value.assert_called_once_with(self.result_ref)
+        ledger_factory.return_value.mark_indexed.assert_called_once_with(
+            self.result_ref, 'sent'
+        )
+
+    def test_received_mailbox_indexing_marks_folder_after_action_succeeds(self):
+        with patch(
+            'opwen_email_server.integration.celery.get_email_storage'
+        ), patch(
+            'opwen_email_server.integration.celery.get_mailbox_storage'
+        ), patch(
+            'opwen_email_server.integration.celery.IndexReceivedEmailForMailbox'
+        ) as action_factory, patch(
+            'opwen_email_server.integration.celery.get_ai_delivery_storage'
+        ), patch(
+            'opwen_email_server.integration.celery.AIDeliveryLedger'
+        ) as ledger_factory:
+            action_factory.return_value.return_value = ('OK', 200)
+            ledger_factory.return_value.mark_indexed.return_value = True
+
+            index_ai_reply_received_for_mailbox.run(self.result_ref)
+
+        action_factory.return_value.assert_called_once_with(self.result_ref)
+        ledger_factory.return_value.mark_indexed.assert_called_once_with(
+            self.result_ref, 'received'
+        )
+
+    def test_mailbox_indexing_raises_if_completion_cannot_be_recorded(self):
+        with patch(
+            'opwen_email_server.integration.celery.get_email_storage'
+        ), patch(
+            'opwen_email_server.integration.celery.get_mailbox_storage'
+        ), patch(
+            'opwen_email_server.integration.celery.IndexSentEmailForMailbox'
+        ) as action_factory, patch(
+            'opwen_email_server.integration.celery.get_ai_delivery_storage'
+        ), patch(
+            'opwen_email_server.integration.celery.AIDeliveryLedger'
+        ) as ledger_factory:
+            action_factory.return_value.return_value = ('OK', 200)
+            ledger_factory.return_value.mark_indexed.return_value = False
+
+            with self.assertRaises(RuntimeError):
+                index_ai_reply_sent_for_mailbox.run(self.result_ref)
+
+    def test_mailbox_recovery_skips_unaccepted_delivery(self):
+        refs = ['pending-reply', 'failed-reply']
+
+        with patch(
+            'opwen_email_server.integration.celery.get_ai_delivery_storage'
+        ) as storage_factory, patch(
+            'opwen_email_server.integration.celery.AIDeliveryLedger'
+        ) as ledger_factory, patch.object(
+            index_ai_reply_sent_for_mailbox, 'apply_async'
+        ) as enqueue_sent, patch.object(
+            index_ai_reply_received_for_mailbox, 'apply_async'
+        ) as enqueue_received, patch(
+            'opwen_email_server.integration.celery._begin_ai_task_monitoring',
+            return_value=(None, None),
+        ), patch(
+            'opwen_email_server.integration.celery._complete_ai_task_monitoring'
+        ):
+            storage_factory.return_value.iter.return_value = iter(refs)
+            ledger = ledger_factory.return_value
+            ledger.get.side_effect = [
+                {'state': 'PENDING'},
+                {'state': 'FAILED'},
+            ]
+
+            recovered = recover_ai_mailbox_indexing.run()
+
+        self.assertEqual(recovered, 0)
+        ledger.ensure_mailbox_indexing.assert_not_called()
+        ledger.reserve_indexing_enqueue.assert_not_called()
+        enqueue_sent.assert_not_called()
+        enqueue_received.assert_not_called()
+
+    def test_mailbox_recovery_continues_after_record_read_fails(self):
+        refs = ['problem-reply', 'healthy-reply']
+
+        with patch(
+            'opwen_email_server.integration.celery.get_ai_delivery_storage'
+        ) as storage_factory, patch(
+            'opwen_email_server.integration.celery.AIDeliveryLedger'
+        ) as ledger_factory, patch.object(
+            index_ai_reply_sent_for_mailbox, 'apply_async'
+        ) as enqueue_sent, patch.object(
+            index_ai_reply_received_for_mailbox, 'apply_async'
+        ) as enqueue_received, patch(
+            'opwen_email_server.integration.celery._begin_ai_task_monitoring',
+            return_value=(None, None),
+        ), patch(
+            'opwen_email_server.integration.celery._complete_ai_task_monitoring'
+        ):
+            storage_factory.return_value.iter.return_value = iter(refs)
+            ledger = ledger_factory.return_value
+            ledger.get.side_effect = [
+                RuntimeError('simulated record read failure'),
+                {'state': 'ACCEPTED'},
+            ]
+            ledger.ensure_mailbox_indexing.return_value = {
+                'sent': {'state': 'PENDING'},
+                'received': {'state': 'PENDING'},
+            }
+            ledger.reserve_indexing_enqueue.return_value = True
+
+            recovered = recover_ai_mailbox_indexing.run()
+
+        self.assertEqual(recovered, 2)
+        self.assertEqual(ledger.get.call_count, 2)
+        ledger.ensure_mailbox_indexing.assert_called_once_with(refs[1])
+        self.assertEqual(
+            ledger.reserve_indexing_enqueue.call_args_list,
+            [
+                ((refs[1], 'sent'), {'cooldown_seconds': 300}),
+                ((refs[1], 'received'), {'cooldown_seconds': 300}),
+            ],
+        )
+        enqueue_sent.assert_called_once_with(
+            args=[refs[1]],
+            queue=config.MAILBOX_SENT_QUEUE,
+        )
+        enqueue_received.assert_called_once_with(
+            args=[refs[1]],
+            queue=config.MAILBOX_RECEIVED_QUEUE,
+        )
+
+    def test_mailbox_recovery_reserves_folders_independently(self):
+        refs = ['reply-one', 'reply-two']
+
+        with patch(
+            'opwen_email_server.integration.celery.get_ai_delivery_storage'
+        ) as storage_factory, patch(
+            'opwen_email_server.integration.celery.AIDeliveryLedger'
+        ) as ledger_factory, patch.object(
+            index_ai_reply_sent_for_mailbox, 'apply_async'
+        ) as enqueue_sent, patch.object(
+            index_ai_reply_received_for_mailbox, 'apply_async'
+        ) as enqueue_received, patch.object(
+            send_ai_reply, 'apply_async'
+        ) as enqueue_reply, patch(
+            'opwen_email_server.integration.celery._begin_ai_task_monitoring',
+            return_value=(None, None),
+        ), patch(
+            'opwen_email_server.integration.celery._complete_ai_task_monitoring'
+        ):
+            storage_factory.return_value.iter.return_value = iter(refs)
+            ledger = ledger_factory.return_value
+            ledger.get.return_value = {'state': 'ACCEPTED'}
+            ledger.reserve_indexing_enqueue.side_effect = [
+                True, False,
+                False, True,
+            ]
+
+            recovered = recover_ai_mailbox_indexing.run()
+
+        self.assertEqual(recovered, 2)
+        self.assertEqual(
+            ledger.reserve_indexing_enqueue.call_args_list,
+            [
+                ((refs[0], 'sent'), {'cooldown_seconds': 300}),
+                ((refs[0], 'received'), {'cooldown_seconds': 300}),
+                ((refs[1], 'sent'), {'cooldown_seconds': 300}),
+                ((refs[1], 'received'), {'cooldown_seconds': 300}),
+            ],
+        )
+        enqueue_sent.assert_called_once_with(
+            args=[refs[0]],
+            queue=config.MAILBOX_SENT_QUEUE,
+        )
+        enqueue_received.assert_called_once_with(
+            args=[refs[1]],
+            queue=config.MAILBOX_RECEIVED_QUEUE,
+        )
+        enqueue_reply.assert_not_called()
+
+    def test_mailbox_recovery_initializes_indexing_metadata(self):
+        refs = ['missing-indexing-metadata']
+
+        with patch(
+            'opwen_email_server.integration.celery.get_ai_delivery_storage'
+        ) as storage_factory, patch(
+            'opwen_email_server.integration.celery.AIDeliveryLedger'
+        ) as ledger_factory, patch.object(
+            index_ai_reply_sent_for_mailbox, 'apply_async'
+        ) as enqueue_sent, patch.object(
+            index_ai_reply_received_for_mailbox, 'apply_async'
+        ) as enqueue_received, patch(
+            'opwen_email_server.integration.celery._begin_ai_task_monitoring',
+            return_value=(None, None),
+        ), patch(
+            'opwen_email_server.integration.celery._complete_ai_task_monitoring'
+        ):
+            storage_factory.return_value.iter.return_value = iter(refs)
+            ledger = ledger_factory.return_value
+            ledger.get.return_value = {'state': 'ACCEPTED'}
+            ledger.ensure_mailbox_indexing.return_value = {
+                'sent': {'state': 'PENDING'},
+                'received': {'state': 'PENDING'},
+            }
+            ledger.reserve_indexing_enqueue.side_effect = [True, True]
+
+            recovered = recover_ai_mailbox_indexing.run()
+
+        self.assertEqual(recovered, 2)
+        ledger.ensure_mailbox_indexing.assert_called_once_with(refs[0])
+        enqueue_sent.assert_called_once_with(
+            args=[refs[0]],
+            queue=config.MAILBOX_SENT_QUEUE,
+        )
+        enqueue_received.assert_called_once_with(
+            args=[refs[0]],
+            queue=config.MAILBOX_RECEIVED_QUEUE,
+        )
+
+    def test_mailbox_recovery_skips_record_when_initialization_fails(self):
+        refs = ['broken-record', 'healthy-record']
+
+        with patch(
+            'opwen_email_server.integration.celery.get_ai_delivery_storage'
+        ) as storage_factory, patch(
+            'opwen_email_server.integration.celery.AIDeliveryLedger'
+        ) as ledger_factory, patch.object(
+            index_ai_reply_sent_for_mailbox, 'apply_async'
+        ) as enqueue_sent, patch.object(
+            index_ai_reply_received_for_mailbox, 'apply_async'
+        ) as enqueue_received, patch(
+            'opwen_email_server.integration.celery._begin_ai_task_monitoring',
+            return_value=(None, None),
+        ), patch(
+            'opwen_email_server.integration.celery._complete_ai_task_monitoring'
+        ):
+            storage_factory.return_value.iter.return_value = iter(refs)
+            ledger = ledger_factory.return_value
+            ledger.get.return_value = {'state': 'ACCEPTED'}
+            ledger.ensure_mailbox_indexing.side_effect = [
+                None,
+                {
+                    'sent': {'state': 'PENDING'},
+                    'received': {'state': 'PENDING'},
+                },
+            ]
+            ledger.reserve_indexing_enqueue.return_value = True
+
+            recovered = recover_ai_mailbox_indexing.run()
+
+        self.assertEqual(recovered, 2)
+        self.assertEqual(
+            ledger.ensure_mailbox_indexing.call_args_list,
+            [((refs[0],), {}), ((refs[1],), {})],
+        )
+        self.assertEqual(
+            ledger.reserve_indexing_enqueue.call_args_list,
+            [
+                ((refs[1], 'sent'), {'cooldown_seconds': 300}),
+                ((refs[1], 'received'), {'cooldown_seconds': 300}),
+            ],
+        )
+        enqueue_sent.assert_called_once_with(
+            args=[refs[1]],
+            queue=config.MAILBOX_SENT_QUEUE,
+        )
+        enqueue_received.assert_called_once_with(
+            args=[refs[1]],
+            queue=config.MAILBOX_RECEIVED_QUEUE,
+        )
+
+    def test_mailbox_recovery_continues_after_one_folder_fails(self):
+        refs = ['problem-reply', 'healthy-reply']
+
+        with patch(
+            'opwen_email_server.integration.celery.get_ai_delivery_storage'
+        ) as storage_factory, patch(
+            'opwen_email_server.integration.celery.AIDeliveryLedger'
+        ) as ledger_factory, patch.object(
+            index_ai_reply_sent_for_mailbox, 'apply_async'
+        ) as enqueue_sent, patch.object(
+            index_ai_reply_received_for_mailbox, 'apply_async'
+        ) as enqueue_received, patch(
+            'opwen_email_server.integration.celery._begin_ai_task_monitoring',
+            return_value=(None, None),
+        ), patch(
+            'opwen_email_server.integration.celery._complete_ai_task_monitoring'
+        ):
+            storage_factory.return_value.iter.return_value = iter(refs)
+            ledger = ledger_factory.return_value
+            ledger.get.return_value = {'state': 'ACCEPTED'}
+            ledger.reserve_indexing_enqueue.side_effect = [
+                RuntimeError('storage error'), True,
+                True, False,
+            ]
+
+            recovered = recover_ai_mailbox_indexing.run()
+
+        self.assertEqual(recovered, 2)
+        enqueue_sent.assert_called_once_with(
+            args=[refs[1]],
+            queue=config.MAILBOX_SENT_QUEUE,
+        )
+        enqueue_received.assert_called_once_with(
+            args=[refs[0]],
+            queue=config.MAILBOX_RECEIVED_QUEUE,
+        )
 
     def test_recovery_enqueues_reserved_deliveries(self):
         refs = ['old-pending', 'due-retry', 'active-sending']
@@ -926,7 +1290,13 @@ class AIEmailJourneyIntegrationTests(TestCase):
         ) as enqueue_delivery, patch.object(
             celery_integration.index_sent_email_for_mailbox,
             'delay',
-        ), patch(
+        ), patch.object(
+            celery_integration.index_ai_reply_sent_for_mailbox,
+            'delay',
+        ) as enqueue_sent_index, patch.object(
+            celery_integration.index_ai_reply_received_for_mailbox,
+            'delay',
+        ) as enqueue_received_index, patch(
             'opwen_email_server.services.ai_sendgrid.SendGridAPIClient'
         ) as sendgrid_factory, patch.object(
             config,
@@ -946,6 +1316,8 @@ class AIEmailJourneyIntegrationTests(TestCase):
             )
 
             enqueue_delivery.assert_called_once_with(result_ref)
+            enqueue_sent_index.assert_not_called()
+            enqueue_received_index.assert_not_called()
 
             self.assertEqual(len(stored_emails), 1)
             stored_email = stored_emails[result_ref]

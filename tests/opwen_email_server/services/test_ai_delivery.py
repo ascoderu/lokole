@@ -631,3 +631,162 @@ class AIDeliveryLedgerTests(TestCase):
         self.assertFalse(applied)
         self.assertEqual(record['state'], SENDING)
         self.assertEqual(record['attempt_history'][0]['outcome'], SENDING)
+
+    def test_ensure_mailbox_indexing_initializes_both_folders(self):
+        self.ledger.ensure_delivery('reply-1')
+
+        record = self.ledger.ensure_mailbox_indexing('reply-1')
+
+        for folder in ('sent', 'received'):
+            self.assertEqual(
+                record['mailbox_indexing'][folder]['state'],
+                'PENDING',
+            )
+            self.assertEqual(
+                record['mailbox_indexing'][folder]['attempts'],
+                0,
+            )
+            self.assertIsNone(
+                record['mailbox_indexing'][folder]['last_enqueued_at'],
+            )
+            self.assertIsNone(
+                record['mailbox_indexing'][folder]['indexed_at'],
+            )
+
+    def test_ensure_mailbox_indexing_preserves_existing_progress(self):
+        self.ledger.ensure_delivery('reply-1')
+        self.ledger.ensure_mailbox_indexing('reply-1')
+        self.assertTrue(self.ledger.mark_indexed('reply-1', 'sent'))
+
+        result = self.storage.read_with_etag('reply-1')
+        content, etag = result
+        record = json.loads(content.decode('utf-8'))
+        del record['mailbox_indexing']['received']
+        self.assertTrue(self.storage.replace_if_match(
+            'reply-1',
+            self.ledger._encode(record),
+            etag,
+        ))
+
+        updated = self.ledger.ensure_mailbox_indexing('reply-1')
+
+        self.assertEqual(
+            updated['mailbox_indexing']['sent']['state'],
+            'INDEXED',
+        )
+        self.assertEqual(
+            updated['mailbox_indexing']['received']['state'],
+            'PENDING',
+        )
+
+    def test_indexing_enqueue_has_independent_folder_cooldowns(self):
+        sending = self._start_delivery()
+        self.ledger.complete_attempt(
+            'reply-1',
+            sending['lease_token'],
+            ACCEPTED,
+            status_code=202,
+        )
+        self.ledger.ensure_mailbox_indexing('reply-1')
+
+        self.assertTrue(
+            self.ledger.reserve_indexing_enqueue('reply-1', 'sent')
+        )
+        self.assertFalse(
+            self.ledger.reserve_indexing_enqueue('reply-1', 'sent')
+        )
+
+        self.assertTrue(
+            self.ledger.reserve_indexing_enqueue('reply-1', 'received')
+        )
+
+        self.now += timedelta(seconds=301)
+
+        self.assertTrue(
+            self.ledger.reserve_indexing_enqueue('reply-1', 'sent')
+        )
+
+        record = self.ledger.get('reply-1')
+        self.assertEqual(
+            record['mailbox_indexing']['sent']['attempts'],
+            2,
+        )
+        self.assertEqual(
+            record['mailbox_indexing']['received']['attempts'],
+            1,
+        )
+
+    def test_indexing_enqueue_rejects_unaccepted_delivery(self):
+        self.ledger.ensure_delivery('reply-1')
+        self.ledger.ensure_mailbox_indexing('reply-1')
+
+        self.assertFalse(
+            self.ledger.reserve_indexing_enqueue('reply-1', 'sent')
+        )
+        self.assertFalse(
+            self.ledger.reserve_indexing_enqueue('reply-1', 'received')
+        )
+
+        record = self.ledger.get('reply-1')
+        self.assertEqual(record['state'], PENDING)
+        self.assertEqual(record['mailbox_indexing']['sent']['attempts'], 0)
+        self.assertEqual(record['mailbox_indexing']['received']['attempts'], 0)
+
+    def test_mark_indexed_preserves_delivery_state_and_timestamp(self):
+        original = self.ledger.ensure_delivery('reply-1')
+        self.ledger.ensure_mailbox_indexing('reply-1')
+
+        marked = self.ledger.mark_indexed('reply-1', 'sent')
+        record = self.ledger.get('reply-1')
+
+        self.assertTrue(marked)
+        self.assertEqual(record['state'], original['state'])
+        self.assertEqual(record['updated_at'], original['updated_at'])
+        self.assertEqual(
+            record['mailbox_indexing']['sent']['state'],
+            'INDEXED',
+        )
+        self.assertEqual(
+            record['mailbox_indexing']['received']['state'],
+            'PENDING',
+        )
+        self.assertEqual(
+            record['mailbox_indexing']['sent']['indexed_at'],
+            self.now.isoformat(),
+        )
+
+    def test_mark_indexed_is_idempotent(self):
+        self.ledger.ensure_delivery('reply-1')
+        self.ledger.ensure_mailbox_indexing('reply-1')
+
+        self.assertTrue(self.ledger.mark_indexed('reply-1', 'received'))
+        first = self.ledger.get('reply-1')
+        indexed_at = first['mailbox_indexing']['received']['indexed_at']
+
+        self.now += timedelta(seconds=60)
+
+        self.assertTrue(self.ledger.mark_indexed('reply-1', 'received'))
+        second = self.ledger.get('reply-1')
+
+        self.assertEqual(
+            second['mailbox_indexing']['received']['indexed_at'],
+            indexed_at,
+        )
+
+    def test_indexing_methods_validate_folder_and_missing_record(self):
+        self.ledger.ensure_delivery('reply-1')
+        self.ledger.ensure_mailbox_indexing('reply-1')
+
+        with self.assertRaises(ValueError):
+            self.ledger.reserve_indexing_enqueue('reply-1', 'inbox')
+
+        with self.assertRaises(ValueError):
+            self.ledger.mark_indexed('reply-1', 'inbox')
+
+        self.assertFalse(
+            self.ledger.reserve_indexing_enqueue('missing', 'sent')
+        )
+        self.assertFalse(self.ledger.mark_indexed('missing', 'sent'))
+
+        with self.assertRaises(KeyError):
+            self.ledger.ensure_mailbox_indexing('missing')

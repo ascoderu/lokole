@@ -38,6 +38,8 @@ from opwen_email_server.mailers import AI_ADDRESS
 from opwen_email_server.mailers import REGISTRY
 from opwen_email_server.utils.email_parser import parse_mime_email
 from opwen_email_server.services.ai_delivery import AIDeliveryLedger
+from opwen_email_server.services.ai_delivery import ACCEPTED
+from opwen_email_server.services.ai_delivery import DELIVERED
 from opwen_email_server.services.ai_monitoring import AIOperationalMonitor
 from opwen_email_server.services.ai_monitoring import AIWorkerMonitor
 from opwen_email_server.services.ai_processing import AIProcessingLedger
@@ -94,6 +96,39 @@ def index_sent_email_for_mailbox(resource_id: str) -> None:
     )
 
     action(resource_id)
+
+
+def _index_ai_reply_for_mailbox(result_ref: str, folder: str) -> None:
+    if folder == 'sent':
+        action = IndexSentEmailForMailbox(
+            email_storage=get_email_storage(),
+            mailbox_storage=get_mailbox_storage(),
+        )
+    elif folder == 'received':
+        action = IndexReceivedEmailForMailbox(
+            email_storage=get_email_storage(),
+            mailbox_storage=get_mailbox_storage(),
+        )
+    else:
+        raise ValueError('folder must be sent or received')
+
+    result = action(result_ref)
+    if not isinstance(result, tuple) or len(result) < 2 or result[1] != 200:
+        raise RuntimeError('AI reply mailbox indexing action did not succeed')
+
+    ledger = AIDeliveryLedger(storage=get_ai_delivery_storage())
+    if not ledger.mark_indexed(result_ref, folder):
+        raise RuntimeError('Unable to record completed AI reply mailbox indexing')
+
+
+@celery.task(ignore_result=True)
+def index_ai_reply_sent_for_mailbox(result_ref: str) -> None:
+    _index_ai_reply_for_mailbox(result_ref, 'sent')
+
+
+@celery.task(ignore_result=True)
+def index_ai_reply_received_for_mailbox(result_ref: str) -> None:
+    _index_ai_reply_for_mailbox(result_ref, 'received')
 
 
 @celery.task(ignore_result=True)
@@ -492,6 +527,142 @@ def recover_ai_deliveries() -> int:
     return recovered
 
 
+@celery.task(ignore_result=True)
+def recover_ai_mailbox_indexing() -> int:
+    monitor, run_token = _begin_ai_task_monitoring(
+        'recover_ai_mailbox_indexing'
+    )
+    failures = 0
+    scanned = 0
+    recovered = 0
+
+    folder_tasks = (
+        ('sent', index_ai_reply_sent_for_mailbox, config.MAILBOX_SENT_QUEUE),
+        (
+            'received',
+            index_ai_reply_received_for_mailbox,
+            config.MAILBOX_RECEIVED_QUEUE,
+        ),
+    )
+
+    try:
+        storage = get_ai_delivery_storage()
+        ledger = AIDeliveryLedger(storage=storage)
+    except Exception as ex:
+        failures += 1
+        logger.error(
+            'Unable to initialize AI mailbox indexing recovery '
+            '(exception_type=%s)',
+            type(ex).__name__,
+        )
+        _complete_ai_task_monitoring(
+            monitor,
+            'recover_ai_mailbox_indexing',
+            run_token,
+            'FAILED',
+            counts={
+                'scanned': scanned,
+                'recovered': recovered,
+                'failed': failures,
+            },
+        )
+        return 0
+
+    try:
+        for result_ref in storage.iter():
+            scanned += 1
+
+            # Only index replies that SendGrid has accepted or delivered.
+            try:
+                record = ledger.get(result_ref)
+            except Exception as ex:
+                failures += 1
+                logger.error(
+                    'Unable to read AI mailbox indexing record during recovery '
+                    '(exception_type=%s)',
+                    type(ex).__name__,
+                )
+                continue
+
+            if not record or record.get('state') not in (
+                ACCEPTED,
+                DELIVERED,
+            ):
+                continue
+
+            # Repair missing indexing metadata before reserving either
+            # folder. This also recovers records left incomplete by enqueue.
+            try:
+                initialized = ledger.ensure_mailbox_indexing(result_ref)
+                if initialized is None:
+                    raise RuntimeError(
+                        'Unable to initialize AI mailbox indexing'
+                    )
+            except Exception as ex:
+                failures += 1
+                logger.error(
+                    'Unable to initialize AI mailbox indexing during recovery '
+                    '(exception_type=%s)',
+                    type(ex).__name__,
+                )
+                continue
+
+            # Each folder is reserved and queued independently.
+            for folder, task, queue_name in folder_tasks:
+                try:
+                    reserved = ledger.reserve_indexing_enqueue(
+                        result_ref,
+                        folder,
+                        cooldown_seconds=300,
+                    )
+                    if not reserved:
+                        continue
+
+                    task.apply_async(
+                        args=[result_ref],
+                        queue=queue_name,
+                    )
+                    recovered += 1
+
+                except Exception as ex:
+                    failures += 1
+                    logger.error(
+                        'Unable to recover AI mailbox indexing '
+                        '(folder=%s, exception_type=%s)',
+                        folder,
+                        type(ex).__name__,
+                    )
+
+    except Exception as ex:
+        failures += 1
+        logger.error(
+            'Unable to scan AI mailbox indexing records '
+            '(exception_type=%s)',
+            type(ex).__name__,
+        )
+
+    if recovered:
+        logger.info(
+            'Queued recovery for %d AI mailbox indexing operations',
+            recovered,
+        )
+
+    outcome = 'FAILED' if failures else 'SUCCESS'
+    _complete_ai_task_monitoring(
+        monitor,
+        'recover_ai_mailbox_indexing',
+        run_token,
+        outcome,
+        counts={
+            'scanned': scanned,
+            'recovered': recovered,
+            'failed': failures,
+        },
+    )
+
+    return recovered
+
+
 def _validated_ai_failure_recipient(sender: str):
     if not isinstance(sender, str) or not sender:
         return None
@@ -836,8 +1007,17 @@ def enqueue_ai_reply(result_ref: str) -> None:
     ledger = AIDeliveryLedger(storage=get_ai_delivery_storage())
     ledger.ensure_delivery(result_ref)
 
+    # Preserve normal AI reply delivery independently of mailbox indexing.
     send_ai_reply.delay(result_ref)
-    index_sent_email_for_mailbox.delay(result_ref)
+
+    if ledger.ensure_mailbox_indexing(result_ref) is None:
+        raise RuntimeError('Unable to initialize AI reply mailbox indexing')
+
+    if ledger.reserve_indexing_enqueue(result_ref, 'sent', cooldown_seconds=300):
+        index_ai_reply_sent_for_mailbox.delay(result_ref)
+
+    if ledger.reserve_indexing_enqueue(result_ref, 'received', cooldown_seconds=300):
+        index_ai_reply_received_for_mailbox.delay(result_ref)
 
 
 @celery.task(ignore_result=True)
@@ -905,9 +1085,12 @@ task_routes = {
     _fqn(register_client): {'queue': config.REGISTER_CLIENT_QUEUE},
     _fqn(index_received_email_for_mailbox): {'queue': config.MAILBOX_RECEIVED_QUEUE},
     _fqn(index_sent_email_for_mailbox): {'queue': config.MAILBOX_SENT_QUEUE},
+    _fqn(index_ai_reply_received_for_mailbox): {'queue': config.MAILBOX_RECEIVED_QUEUE},
+    _fqn(index_ai_reply_sent_for_mailbox): {'queue': config.MAILBOX_SENT_QUEUE},
     _fqn(process_service_email): {'queue': config.PROCESS_SERVICE_QUEUE},
     _fqn(send_ai_reply): {'queue': config.AI_DELIVERY_QUEUE},
     _fqn(recover_ai_deliveries): {'queue': config.AI_DELIVERY_QUEUE},
+    _fqn(recover_ai_mailbox_indexing): {'queue': config.AI_DELIVERY_QUEUE},
     _fqn(recover_ai_processing): {'queue': config.PROCESS_SERVICE_QUEUE},
     _fqn(cleanup_sendgrid_webhook_receipts): {'queue': config.AI_DELIVERY_QUEUE},
     _fqn(mark_stale_ai_workers): {'queue': config.AI_DELIVERY_QUEUE},
@@ -924,6 +1107,11 @@ celery.conf.update(
     beat_schedule={
         'recover-ai-deliveries': {
             'task': _fqn(recover_ai_deliveries),
+            'schedule': 60.0,
+            'options': {'queue': config.AI_DELIVERY_QUEUE},
+        },
+        'recover-ai-mailbox-indexing': {
+            'task': _fqn(recover_ai_mailbox_indexing),
             'schedule': 60.0,
             'options': {'queue': config.AI_DELIVERY_QUEUE},
         },
