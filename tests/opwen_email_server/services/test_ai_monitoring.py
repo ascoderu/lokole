@@ -61,6 +61,14 @@ class AIOperationalMonitorTests(TestCase):
             token_factory=lambda: next(self.tokens),
         )
 
+    def test_mailbox_indexing_recovery_is_a_supported_task(self):
+        token = self.monitor.begin('recover_ai_mailbox_indexing')
+
+        record = self.monitor.get('recover_ai_mailbox_indexing')
+
+        self.assertEqual(token, 'run-1')
+        self.assertEqual(record['outcome'], 'RUNNING')
+
     def test_begin_creates_running_record(self):
         token = self.monitor.begin('recover_ai_processing')
 

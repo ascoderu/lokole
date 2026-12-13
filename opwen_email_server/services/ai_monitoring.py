@@ -8,6 +8,7 @@ from uuid import uuid4
 MONITORED_TASKS = frozenset({
     'recover_ai_processing',
     'recover_ai_deliveries',
+    'recover_ai_mailbox_indexing',
     'cleanup_sendgrid_webhook_receipts',
     'mark_stale_ai_workers',
 })

@@ -79,6 +79,36 @@ class AzureConditionalBlobStorageTests(TestCase):
             provider='AZURE_BLOBS',
         )
 
+    def test_iter_preserves_resource_names_without_generated_suffix(self):
+        resources = [
+            Mock(name='resource-one'),
+            Mock(name='resource-two'),
+        ]
+        resources[0].name = 'resource-one'
+        resources[1].name = 'resource-two'
+
+        client = Mock()
+        client.iterate_objects.return_value = iter(resources)
+        self._storage.__dict__['_client'] = client
+
+        self.assertEqual(
+            list(self._storage.iter()),
+            ['resource-one', 'resource-two'],
+        )
+
+    def test_iter_with_prefix_preserves_resource_names(self):
+        resource = Mock()
+        resource.name = 'prefix/resource-one'
+
+        client = Mock()
+        client.iterate_objects.return_value = iter([resource])
+        self._storage.__dict__['_client'] = client
+
+        self.assertEqual(
+            list(self._storage.iter(prefix='prefix/')),
+            ['resource-one'],
+        )
+
     def _given_driver(self, status):
         driver = Mock()
         container = Mock()

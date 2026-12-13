@@ -2,7 +2,7 @@ services:
   azurite:
     image: mcr.microsoft.com/azure-storage/azurite:latest
     container_name: lokole-ai-reconcile-azurite
-    command: ['azurite-blob', '--blobHost=0.0.0.0']
+    command: ['azurite-blob', '--blobHost=0.0.0.0', '--location', '/data']
     environment:
       AZURITE_ACCOUNTS: '${AZURITE_ACCOUNT}:${AZURITE_KEY};'
     ports:

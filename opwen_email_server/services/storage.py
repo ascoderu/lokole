@@ -140,8 +140,9 @@ class _BaseAzureStorage(LogMixin):
             if prefix is not None:
                 resource_id = resource_id[len(prefix):]
 
-            if resource_id.endswith(self._generated_suffix):
-                resource_id = resource_id[:-len(self._generated_suffix)]
+            suffix = self._generated_suffix
+            if suffix and resource_id.endswith(suffix):
+                resource_id = resource_id[:-len(suffix)]
 
             yield resource_id
             self.log_debug('listed resource')
