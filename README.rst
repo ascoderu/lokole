@@ -380,3 +380,95 @@ and a translation editor such as `poedit <https://poedit.net/>`_. Then follow th
 
   # finalize the translation file
   pybabel compile -d opwen_email_client/webapp/translations
+
+-------------------------------
+AI email delivery verification
+-------------------------------
+
+Development milestone — 2026-12-13
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The Lokole AI outbound email path has been verified with a real SendGrid
+delivery to a Lokole mailbox.
+
+Verified test details:
+
+- Sender configured by the AI mailer: ``ai@bot.lokole.ca``.
+- Sender presented to the recipient: ``ai-bot@lokole.ca``.
+- Recipient: ``a Lokole test mailbox``.
+- Subject: ``Lokole AI – Outbound Delivery Test``.
+- SendGrid API credential check: HTTP 200.
+- SendGrid message submission: HTTP 202 (accepted).
+- Final delivery: confirmed by receipt in the recipient's Lokole inbox.
+
+The test invoked the AI-specific SendGrid sender directly in a disposable
+Docker container. It did not start the application stack or Celery workers.
+It verified outbound provider submission and actual mailbox receipt, but
+did not exercise the complete Celery delivery-ledger workflow.
+
+SendGrid inbound email parsing and webhook delivery remain to be tested.
+This milestone records development verification only; it does not indicate
+a production deployment.
+
+-------------------------------
+AI inbound webhook verification
+-------------------------------
+
+Local development milestone — 2026-12-13
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The synthetic SendGrid-style inbound webhook path has been verified locally.
+
+Verified test details:
+
+- A temporary EC P-256 key was generated for webhook signature verification.
+- A correctly signed synthetic multipart request was accepted with HTTP 200.
+- The real Connexion webhook route executed.
+- The ``ReceiveInboundEmail`` action stored the parsed MIME message.
+- One processing task was submitted to a mocked queue.
+- The stored message ID matched the queued task ID.
+- Replaying the exact same signed request returned HTTP 200 without
+  storing another message or submitting another processing task.
+
+The test used in-memory raw-message and receipt storage and a mocked task
+queue. It exercised the local signature-verification, replay-protection,
+route, storage, and task-enqueue handoff.
+
+This was a synthetic local test. It did not contact SendGrid, receive a
+real inbound email, use live Azure storage, start Celery workers, change
+DNS or MX records, or expose the webhook publicly.
+
+Live SendGrid Inbound Parse delivery and the complete downstream email
+processing workflow remain unverified. This milestone records development
+verification only; it does not indicate a production deployment.
+
+--------------------------------
+AI server test-suite verification
+--------------------------------
+
+Local development milestone — 2026-12-13
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The complete Lokole email-server test suite has passed in an isolated
+Docker test environment.
+
+Test results:
+
+- Test runner: ``nose2 0.12.0``.
+- Python version: ``3.9.25``.
+- Tests executed: 535.
+- Tests passed: 523.
+- Tests skipped: 12.
+- Failures: 0.
+- Errors: 0.
+
+The isolated test image included the development dependency
+``pypdf==6.1.3``, which is used by PDF-related tests.
+
+The test container ran with networking disabled, the repository mounted
+read-only, and an in-memory queue configuration. No production services,
+Celery workers, live AI provider calls, or live email delivery were used.
+
+This milestone verifies the server test suite in the local development
+environment. It does not constitute a production deployment or live
+end-to-end verification of external services.

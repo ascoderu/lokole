@@ -10,3 +10,5 @@ bandit==1.7.4
 pbr==5.11.1  # Explicit dependency for bandit
 yapf==0.32.0
 watchdog[watchmedo]==2.1.9
+
+pypdf==6.1.3

@@ -473,6 +473,57 @@ class SendgridWebhookConnexionTests(unittest.TestCase):
         handler.assert_not_called()
 
 
+    def test_valid_signed_request_reaches_receive_action_and_replay_is_suppressed(self):
+        from hashlib import sha256
+
+        from opwen_email_server.actions import ReceiveInboundEmail
+        from opwen_email_server.services.auth import NoAuth
+
+        raw_records = {}
+        queued_resource_ids = []
+
+        raw_storage = Mock()
+        raw_storage.store_text.side_effect = (
+            lambda resource_id, email: raw_records.__setitem__(
+                resource_id, email,
+            )
+        )
+
+        receive_action = ReceiveInboundEmail(
+            auth=NoAuth(),
+            raw_email_storage=raw_storage,
+            next_task=queued_resource_ids.append,
+        )
+        client = self.build_connexion_client(receive_action)
+        headers = self.signed_headers()
+
+        first = client.post(
+            '/api/email/sendgrid/service',
+            data=self.body,
+            headers=headers,
+        )
+        second = client.post(
+            '/api/email/sendgrid/service',
+            data=self.body,
+            headers=headers,
+        )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(len(raw_records), 1)
+        self.assertEqual(raw_storage.store_text.call_count, 1)
+        self.assertEqual(len(queued_resource_ids), 1)
+
+        resource_id, stored_email = next(iter(raw_records.items()))
+        expected_resource_id = sha256(
+            stored_email.encode('utf-8')
+        ).hexdigest()
+
+        self.assertEqual(resource_id, expected_resource_id)
+        self.assertEqual(queued_resource_ids, [resource_id])
+        self.assertIn('Test message', stored_email)
+
+
 class SendgridEventWebhookHttpTests(unittest.TestCase):
 
     def setUp(self):

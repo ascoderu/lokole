@@ -8,7 +8,7 @@ from random import choice
 from string import ascii_letters
 from unittest import TestCase
 from unittest import skipUnless
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, patch, call
 
 from cached_property import cached_property
 from kombu import Connection
@@ -580,6 +580,61 @@ class AIDeliveryTaskTests(TestCase):
         enqueue_received.assert_called_once_with(
             args=[refs[0]],
             queue=config.MAILBOX_RECEIVED_QUEUE,
+        )
+
+    def test_mailbox_recovery_continues_after_folder_publish_fails(self):
+        refs = ['problem-reply', 'healthy-reply']
+
+        with patch(
+            'opwen_email_server.integration.celery.get_ai_delivery_storage'
+        ) as storage_factory, patch(
+            'opwen_email_server.integration.celery.AIDeliveryLedger'
+        ) as ledger_factory, patch.object(
+            index_ai_reply_sent_for_mailbox, 'apply_async'
+        ) as enqueue_sent, patch.object(
+            index_ai_reply_received_for_mailbox, 'apply_async'
+        ) as enqueue_received, patch(
+            'opwen_email_server.integration.celery._begin_ai_task_monitoring',
+            return_value=(None, None),
+        ), patch(
+            'opwen_email_server.integration.celery._complete_ai_task_monitoring'
+        ) as complete_monitoring:
+            storage_factory.return_value.iter.return_value = iter(refs)
+            ledger = ledger_factory.return_value
+            ledger.get.return_value = {'state': 'ACCEPTED'}
+            ledger.ensure_mailbox_indexing.return_value = {
+                'sent': {'state': 'PENDING'},
+                'received': {'state': 'PENDING'},
+            }
+            ledger.reserve_indexing_enqueue.return_value = True
+            enqueue_sent.side_effect = [
+                RuntimeError('simulated task publish failure'),
+                None,
+            ]
+
+            recovered = recover_ai_mailbox_indexing.run()
+
+        self.assertEqual(recovered, 3)
+        self.assertEqual(
+            enqueue_sent.call_args_list,
+            [
+                call(args=[refs[0]], queue=config.MAILBOX_SENT_QUEUE),
+                call(args=[refs[1]], queue=config.MAILBOX_SENT_QUEUE),
+            ],
+        )
+        self.assertEqual(
+            enqueue_received.call_args_list,
+            [
+                call(args=[refs[0]], queue=config.MAILBOX_RECEIVED_QUEUE),
+                call(args=[refs[1]], queue=config.MAILBOX_RECEIVED_QUEUE),
+            ],
+        )
+        complete_monitoring.assert_called_once_with(
+            None,
+            'recover_ai_mailbox_indexing',
+            None,
+            'FAILED',
+            counts={'scanned': 2, 'recovered': 3, 'failed': 1},
         )
 
     def test_recovery_enqueues_reserved_deliveries(self):
@@ -1392,6 +1447,174 @@ class AIEmailJourneyIntegrationTests(TestCase):
 
             raw_storage.delete.assert_called_once_with(self.resource_id)
 
+
+    def test_retry_after_delivery_enqueue_failure_reuses_reply_without_duplicate_send(self):
+        message = EmailMessage()
+        message['From'] = 'researcher@example.org'
+        message['To'] = AI_ADDRESS
+        message['Subject'] = 'Research request'
+        message.set_content('Research the history of Lokole.')
+
+        raw_storage = Mock()
+        raw_storage.fetch_text.return_value = message.as_string()
+
+        stored_emails = {}
+        email_storage = Mock()
+        email_storage.store_object.side_effect = (
+            lambda resource_id, email: stored_emails.update({
+                resource_id: email,
+            })
+        )
+
+        def fetch_stored_email(resource_id):
+            if resource_id not in stored_emails:
+                raise ObjectDoesNotExistError(None, None, None)
+            return stored_emails[resource_id]
+
+        email_storage.fetch_object.side_effect = fetch_stored_email
+
+        processing_storage = InMemoryAIProcessingStorage()
+        delivery_storage = InMemoryAIProcessingStorage()
+        clock = [datetime.now(timezone.utc)]
+
+        def processing_ledger_factory(storage):
+            return AIProcessingLedger(
+                storage=storage,
+                now=lambda: clock[0],
+            )
+
+        provider = Mock()
+        provider.research.return_value = {
+            'answer': 'Lokole provides offline email access.',
+            'sources': [{
+                'title': 'Lokole project',
+                'url': 'https://ascoderu.ca/',
+            }],
+        }
+        formatter = AIEmailFormatter(
+            provider=provider,
+            pdf_generator=PDFGenerator(),
+        )
+
+        result_ref = sha256(
+            ('lokole-ai-reply:' + self.resource_id).encode('utf-8')
+        ).hexdigest()
+
+        with patch.object(
+            celery_integration,
+            'get_raw_email_storage',
+            return_value=raw_storage,
+        ), patch.object(
+            celery_integration,
+            'get_email_storage',
+            return_value=email_storage,
+        ), patch.object(
+            celery_integration,
+            'get_ai_processing_storage',
+            return_value=processing_storage,
+        ), patch.object(
+            celery_integration,
+            'get_ai_delivery_storage',
+            return_value=delivery_storage,
+        ), patch.object(
+            celery_integration,
+            'AIProcessingLedger',
+            new=processing_ledger_factory,
+        ), patch.dict(
+            celery_integration.REGISTRY,
+            {AI_ADDRESS: formatter},
+        ), patch.object(
+            send_ai_reply,
+            'delay',
+            side_effect=[
+                RuntimeError('simulated delivery task publish failure'),
+                None,
+            ],
+        ) as enqueue_delivery, patch.object(
+            celery_integration.index_ai_reply_sent_for_mailbox,
+            'delay',
+        ) as enqueue_sent_index, patch.object(
+            celery_integration.index_ai_reply_received_for_mailbox,
+            'delay',
+        ) as enqueue_received_index, patch.object(
+            process_service_email,
+            'apply_async',
+        ) as schedule_retry, patch(
+            'opwen_email_server.services.ai_sendgrid.SendGridAPIClient'
+        ) as sendgrid_factory, patch.object(
+            config,
+            'SENDGRID_KEY',
+            'test-sendgrid-key',
+        ):
+            sendgrid_client = sendgrid_factory.return_value
+            sendgrid_client.client = Mock()
+            sendgrid_client.send.return_value.status_code = 202
+
+            with self.assertRaises(RuntimeError):
+                process_service_email.run(self.resource_id)
+
+            first_record = AIProcessingLedger(
+                storage=processing_storage,
+                now=lambda: clock[0],
+            ).get(self.resource_id)
+            self.assertEqual(first_record['state'], 'REPLY_STORED')
+            self.assertEqual(first_record['result_ref'], result_ref)
+            self.assertEqual(len(stored_emails), 1)
+            enqueue_delivery.assert_called_once_with(result_ref)
+            schedule_retry.assert_called_once()
+            enqueue_sent_index.assert_not_called()
+            enqueue_received_index.assert_not_called()
+
+            clock[0] += timedelta(seconds=31)
+            process_service_email.run(self.resource_id)
+
+            # The retry must reuse the stored reply, not call the AI provider
+            # or generate and store another PDF.
+            provider.research.assert_called_once()
+            email_storage.store_object.assert_called_once()
+            self.assertEqual(len(stored_emails), 1)
+
+            self.assertEqual(enqueue_delivery.call_count, 2)
+            self.assertEqual(
+                [call.args for call in enqueue_delivery.call_args_list],
+                [(result_ref,), (result_ref,)],
+            )
+            # Indexing must wait until the delivery is accepted.
+            enqueue_sent_index.assert_not_called()
+            enqueue_received_index.assert_not_called()
+
+            processing_record = AIProcessingLedger(
+                storage=processing_storage,
+                now=lambda: clock[0],
+            ).get(self.resource_id)
+            self.assertEqual(
+                processing_record['state'],
+                'DELIVERY_QUEUED',
+            )
+            self.assertEqual(processing_record['result_ref'], result_ref)
+
+            delivery_ledger = AIDeliveryLedger(
+                storage=delivery_storage,
+            )
+            self.assertEqual(
+                delivery_ledger.get(result_ref)['state'],
+                'PENDING',
+            )
+
+            # Even if the queued delivery task runs twice, only one
+            # provider submission should occur.
+            send_ai_reply.run(result_ref)
+            send_ai_reply.run(result_ref)
+
+            sendgrid_client.send.assert_called_once()
+            final_record = delivery_ledger.get(result_ref)
+            self.assertEqual(final_record['state'], 'ACCEPTED')
+            self.assertEqual(final_record['attempts'], 1)
+            self.assertEqual(
+                final_record['attempt_history'][-1]['outcome'],
+                'ACCEPTED',
+            )
+            raw_storage.delete.assert_called_once_with(self.resource_id)
 
 class InMemoryAIProcessingStorage:
 

@@ -228,6 +228,33 @@ class IndexReceivedEmailForMailboxTests(TestCase):
                                                         'indexed')
         self.assertEqual(self.mailbox_storage.store_text.call_count, 2)
 
+    def test_partial_received_indexing_failure_propagates(self):
+        email_id = '123'
+        email = {
+            'to': ['1@bar.lokole.ca'],
+            'cc': ['2@baz.lokole.ca'],
+            'sent_at': '2019-10-26 22:47',
+            'from': 'sender@example.org',
+        }
+        self.email_storage.fetch_object.return_value = email
+        self.mailbox_storage.store_text.side_effect = [
+            None,
+            RuntimeError('simulated mailbox storage failure'),
+        ]
+
+        with self.assertRaises(RuntimeError):
+            self._execute_action(email_id)
+
+        self.assertEqual(self.mailbox_storage.store_text.call_count, 2)
+        self.mailbox_storage.store_text.assert_any_call(
+            'bar.lokole.ca/1@bar.lokole.ca/received/527869980/123',
+            'indexed',
+        )
+        self.mailbox_storage.store_text.assert_any_call(
+            'baz.lokole.ca/2@baz.lokole.ca/received/527869980/123',
+            'indexed',
+        )
+
     def _execute_action(self, *args, **kwargs):
         action = actions.IndexReceivedEmailForMailbox(
             email_storage=self.email_storage,
